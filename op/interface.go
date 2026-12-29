@@ -47,7 +47,9 @@ type Session struct {
 // Child pairs the selected payload with its L2 block reference.
 // Use Ref as the next parent only after accepting the child.
 type Child struct {
-	Ref     eth.L2BlockRef
+	Ref eth.L2BlockRef
+	// Payload is reconstructed from the batch. It includes the L1-info
+	// deposit and excludes user deposits, which L1 derivation rebuilds.
 	Payload *eth.ExecutionPayload
 }
 
