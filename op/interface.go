@@ -44,13 +44,14 @@ type Session struct {
 	Anchor eth.L2BlockRef
 }
 
-// Child pairs the selected payload with its L2 block reference.
+// Child pairs the selected block with its L2 block reference.
 // Use Ref as the next parent only after accepting the child.
 type Child struct {
 	Ref eth.L2BlockRef
-	// Payload is reconstructed from the batch. It includes the L1-info
-	// deposit and excludes user deposits, which L1 derivation rebuilds.
-	Payload *eth.ExecutionPayload
+	// Block preserves the original header, so Block.Hash() equals Ref.Hash.
+	// Its body includes the L1-info deposit but omits user deposits, which
+	// L1 derivation rebuilds. Do not recompute the header from this body.
+	Block *types.Block
 }
 
 // Callers can use errors.Is to distinguish these errors from context cancellation.

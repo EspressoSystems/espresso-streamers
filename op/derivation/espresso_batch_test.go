@@ -15,11 +15,13 @@ import (
 	"github.com/ethereum-optimism/optimism/op-service/eth"
 	"github.com/ethereum-optimism/optimism/op-service/signer"
 	"github.com/ethereum-optimism/optimism/op-service/testlog"
+	"github.com/ethereum-optimism/optimism/op-service/testutils"
 	"github.com/ethereum/go-ethereum/common"
 	gethTypes "github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/rlp"
+	"github.com/ethereum/go-ethereum/trie"
 	"github.com/stretchr/testify/require"
 )
 
@@ -138,6 +140,27 @@ func TestBatchRoundtrip(t *testing.T) {
 	require.NoError(t, err, "failed to convert decoded batch back to block")
 	require.Equal(t, originalBlock.Hash(), decodedBlock.Hash(), "decoded block hash mismatch")
 	require.Equal(t, 0, slices.CompareFunc(originalBlock.Transactions(), decodedBlock.Transactions(), compareTransaction), "decoded block transactions mismatch")
+}
+
+func TestToBlockPreservesHeaderWithoutUserDeposits(t *testing.T) {
+	rng := rand.New(rand.NewSource(3))
+	base := dtest.RandomL2BlockWithChainId(rng, 1, defaultTestRollUpConfig.L2ChainID)
+	header := base.Header()
+	header.ParentBeaconRoot = &common.Hash{0x42}
+	userDeposit := gethTypes.NewTx(testutils.GenerateDeposit(common.Hash{1}, rng))
+	txs := base.Transactions()
+	body := &gethTypes.Body{Transactions: []*gethTypes.Transaction{txs[0], userDeposit, txs[1]}}
+	original := gethTypes.NewBlock(header, body, nil, trie.NewStackTrie(nil), gethTypes.DefaultBlockConfig)
+
+	batch, err := BlockToEspressoBatch(defaultTestRollUpConfig, original)
+	require.NoError(t, err)
+	block, err := batch.ToBlock(defaultTestRollUpConfig)
+	require.NoError(t, err)
+
+	// The next child references the original header, even though the body
+	// now contains only the L1-info deposit and the sequencer transaction.
+	require.Equal(t, original.Hash(), block.Hash())
+	require.Equal(t, 0, slices.CompareFunc(txs, block.Transactions(), compareTransaction))
 }
 
 // TestToBlockRejectsMalformedBatch verifies that ToBlock rejects validly-structured but
