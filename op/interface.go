@@ -191,22 +191,23 @@ type L2PayloadSource interface {
 	PayloadByHash(ctx context.Context, hash common.Hash) (*eth.ExecutionPayloadEnvelope, error)
 }
 
-// RecoveryPoint pairs the checked L2 parent with the first HotShot height
-// to scan, inclusive. Both values come from the same recovery attempt.
-type RecoveryPoint struct {
-	Anchor       eth.L2BlockRef
-	HotShotStart uint64
-}
+//nolint:unused // Remove when Start and SetBatchPosition use the shared resolver.
+type (
+	// recoveryPoint pairs the checked L2 parent with the first HotShot height
+	// to scan, inclusive. Both values come from the same recovery attempt.
+	recoveryPoint struct {
+		Anchor       eth.L2BlockRef
+		HotShotStart uint64
+	}
 
-// RecoveryResolver checks the supplied local safe block and finds the first
-// HotShot height to scan at startup or on reset.
-type RecoveryResolver interface {
-	// Resolve verifies the header hash and transaction root before reading the
-	// Espresso Light Client checkpoint at the block's L1 origin. It returns
-	// ErrSourceUnavailable for missing data or ErrInconsistentInput for
-	// conflicting inputs. The caller starts a new session only on success.
-	Resolve(ctx context.Context, safeHash common.Hash) (RecoveryPoint, error)
-}
+	recoveryResolver interface {
+		// Resolve verifies the header hash and transaction root before reading
+		// the Espresso Light Client checkpoint at the block's L1 origin.
+		// It returns ErrSourceUnavailable for missing data or ErrInconsistentInput
+		// for conflicting inputs. Only success permits a new session.
+		Resolve(ctx context.Context, safeHash common.Hash) (recoveryPoint, error)
+	}
+)
 
 // Subset of L1 state we're interested in for a particular L1 origin block:
 // the block hash, used to validate a batch's declared L1 origin.
