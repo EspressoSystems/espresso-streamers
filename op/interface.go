@@ -2,14 +2,86 @@ package op
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/big"
+	"time"
 
 	espressoCommon "github.com/EspressoSystems/espresso-network/sdks/go/types"
+	"github.com/ethereum-optimism/optimism/op-node/rollup"
+	"github.com/ethereum-optimism/optimism/op-service/eth"
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/log"
 )
+
+// BlockStream selects the next eligible L2 block for a consumer's current parent.
+// Consumers must coordinate acceptance with resets so results from cancelled
+// requests or superseded sessions cannot change their state.
+type BlockStream interface {
+	// Start checks the node's local safe block and resolves its historical
+	// Espresso checkpoint before starting the first session.
+	Start(ctx context.Context, safeHash common.Hash) (Session, error)
+
+	// SetBatchPosition invalidates the old session before resolving safeHash,
+	// even when the hash is unchanged. On failure, recovery remains pending.
+	SetBatchPosition(ctx context.Context, safeHash common.Hash) (Session, error)
+
+	// NextChild returns the first eligible child in Espresso order, or
+	// (nil, nil) immediately when none is ready. Rejections stay internal.
+	// Retry with the same parent until the consumer accepts the child.
+	NextChild(ctx context.Context, sessionID uint64, parent eth.L2BlockRef) (*Child, error)
+
+	// Stop ends the session and cancels polling and outstanding requests.
+	Stop()
+}
+
+// Session carries a fresh ID on every successful start or reset, even at
+// the same anchor. Use Anchor as the first parent.
+type Session struct {
+	ID     uint64
+	Anchor eth.L2BlockRef
+}
+
+// Child pairs the selected payload with its L2 block reference.
+// Use Ref as the next parent only after accepting the child.
+type Child struct {
+	Ref     eth.L2BlockRef
+	Payload *eth.ExecutionPayload
+}
+
+// Callers can use errors.Is to distinguish these errors from context cancellation.
+var (
+	// ErrSourceUnavailable means required data could not be fetched.
+	// Retry with the same safe hash or parent.
+	ErrSourceUnavailable = errors.New("streamer source unavailable")
+	// ErrInconsistentInput means the safe block or parent failed a consistency
+	// check. Refresh the inputs and reconcile the safe head before retrying.
+	ErrInconsistentInput = errors.New("inconsistent streamer input")
+	// ErrStaleSession means the request belongs to a session that ended.
+	ErrStaleSession = errors.New("stale streamer session")
+)
+
+// Config supplies the chain rules and polling settings for BlockStream.
+type Config struct {
+	Rollup                    *rollup.Config // L2ChainID also selects the Espresso namespace.
+	BatchAuthenticatorAddress common.Address
+	RetryInterval             time.Duration
+	IdlePollInterval          time.Duration
+}
+
+// Dependencies groups one consumer's inputs. L2 and L2Payloads must refer
+// to the same L2 chain. Only recovery needs the full payload by hash.
+type Dependencies struct {
+	Espresso    EspressoClient
+	L1          L1Client
+	L2          L2Client
+	L2Payloads  L2PayloadSource
+	LightClient LightClientCallerInterface
+	SyncStatus  func(context.Context) (*eth.SyncStatus, error)
+	Logger      log.Logger
+}
 
 // BatchValidity is the verdict checkBatch reaches about a batch.
 type BatchValidity uint8
@@ -91,10 +163,32 @@ type L1Client interface {
 	bind.ContractCaller
 }
 
-// L2Client is the subset of the L2 execution client the streamer needs: resolving
-// the hash of the block it is anchored to, so the caller does not have to supply it.
+// L2Client provides the height-based lookups used by the streamer.
 type L2Client interface {
 	HeaderHashByNumber(ctx context.Context, number *big.Int) (common.Hash, error)
+}
+
+// L2PayloadSource fetches the block identified by the supplied hash,
+// even if the local safe head has since changed.
+type L2PayloadSource interface {
+	PayloadByHash(ctx context.Context, hash common.Hash) (*eth.ExecutionPayloadEnvelope, error)
+}
+
+// RecoveryPoint pairs the checked L2 parent with the first HotShot height
+// to scan, inclusive. Both values come from the same recovery attempt.
+type RecoveryPoint struct {
+	Anchor       eth.L2BlockRef
+	HotShotStart uint64
+}
+
+// RecoveryResolver checks the supplied local safe block and finds the first
+// HotShot height to scan at startup or on reset.
+type RecoveryResolver interface {
+	// Resolve verifies the header hash and transaction root before reading the
+	// Espresso Light Client checkpoint at the block's L1 origin. It returns
+	// ErrSourceUnavailable for missing data or ErrInconsistentInput for
+	// conflicting inputs. The caller starts a new session only on success.
+	Resolve(ctx context.Context, safeHash common.Hash) (RecoveryPoint, error)
 }
 
 // Subset of L1 state we're interested in for a particular L1 origin block:
