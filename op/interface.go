@@ -16,24 +16,35 @@ import (
 	"github.com/ethereum/go-ethereum/log"
 )
 
-// BlockStream selects the next eligible L2 block for a consumer's current parent.
-// Consumers must coordinate acceptance with resets so results from cancelled
-// requests or superseded sessions cannot change their state.
+// BlockStream is the [Part I Streamer API] for requesting the next eligible L2
+// block. Consumers must coordinate acceptance with resets so results from
+// cancelled requests or superseded sessions cannot change their state.
+//
+// Contexts apply only to individual calls. Before retrying Start or
+// SetBatchPosition, re-read the node's local safe head and use its hash.
+//
+// [Part I Streamer API]: https://github.com/EspressoSystems/celo-integration-spec/blob/main/op-stack-integration/README.md#consumer-interface
 type BlockStream interface {
-	// Start checks the node's local safe block and resolves its historical
-	// Espresso checkpoint before starting the first session.
+	// Start verifies the local safe block and looks up its historical Espresso
+	// checkpoint, then starts a session and polls in the background until Stop.
+	// If initialization fails, retry Start. Calling Start while running
+	// returns ErrAlreadyStarted, even if a reset is pending.
 	Start(ctx context.Context, safeHash common.Hash) (Session, error)
 
-	// SetBatchPosition invalidates the old session before resolving safeHash,
-	// even when the hash is unchanged. On failure, recovery remains pending.
+	// SetBatchPosition resets the session without restarting polling. It
+	// invalidates the old session before checking the safe block and looking
+	// up its checkpoint, even if the hash is unchanged. On failure, retry
+	// SetBatchPosition. Selection stays paused until the reset succeeds.
 	SetBatchPosition(ctx context.Context, safeHash common.Hash) (Session, error)
 
 	// NextChild returns the first eligible child in Espresso order, or
 	// (nil, nil) immediately when none is ready. Rejections stay internal.
-	// Retry with the same parent until the consumer accepts the child.
+	// Retry with the same parent after a wait, a transient source failure or
+	// failed acceptance, provided the session is still current.
 	NextChild(ctx context.Context, sessionID uint64, parent eth.L2BlockRef) (*Child, error)
 
 	// Stop ends the session and cancels polling and outstanding requests.
+	// It is safe to call repeatedly. Call Start again to begin a new session.
 	Stop()
 }
 
@@ -56,13 +67,16 @@ type Child struct {
 
 // Callers can use errors.Is to distinguish these errors from context cancellation.
 var (
+	// ErrNotStarted is returned by SetBatchPosition and NextChild before a
+	// successful Start or after Stop.
+	ErrNotStarted = errors.New("streamer not started")
 	// ErrSourceUnavailable means required data could not be fetched.
-	// Retry with the same safe hash or parent.
 	ErrSourceUnavailable = errors.New("streamer source unavailable")
 	// ErrInconsistentInput means the safe block or parent failed a consistency
 	// check. Refresh the inputs and reconcile the safe head before retrying.
 	ErrInconsistentInput = errors.New("inconsistent streamer input")
-	// ErrStaleSession means the request belongs to a session that ended.
+	// ErrStaleSession means the request belongs to an invalidated session,
+	// including while a reset is pending.
 	ErrStaleSession = errors.New("stale streamer session")
 )
 
