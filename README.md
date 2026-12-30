@@ -4,7 +4,7 @@ Go library for streaming batches from [Espresso](https://github.com/EspressoSyst
 
 ## Requirements
 
-- [Go](https://go.dev/) 1.25+
+- [Go](https://go.dev/) 1.26.5+
 - [just](https://just.systems/)
 - [golangci-lint](https://golangci-lint.run/)
 - [abigen](https://geth.ethereum.org/docs/tools/abigen) (for generating Go bindings)

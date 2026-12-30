@@ -147,7 +147,7 @@ func TestToBlockPreservesHeaderWithoutUserDeposits(t *testing.T) {
 	base := dtest.RandomL2BlockWithChainId(rng, 1, defaultTestRollUpConfig.L2ChainID)
 	header := base.Header()
 	header.ParentBeaconRoot = &common.Hash{0x42}
-	userDeposit := gethTypes.NewTx(testutils.GenerateDeposit(common.Hash{1}, rng))
+	userDeposit := testutils.TxFromDeposit(testutils.GenerateDeposit(common.Hash{1}, rng))
 	txs := base.Transactions()
 	body := &gethTypes.Body{Transactions: []*gethTypes.Transaction{txs[0], userDeposit, txs[1]}}
 	original := gethTypes.NewBlock(header, body, nil, trie.NewStackTrie(nil), gethTypes.DefaultBlockConfig)

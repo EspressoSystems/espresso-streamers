@@ -15,9 +15,11 @@ import (
 	"github.com/ethereum-optimism/optimism/op-service/crypto"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
 	opsigner "github.com/ethereum-optimism/optimism/op-service/signer"
+	"github.com/ethereum-optimism/optimism/op-service/testlog"
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
 	geth_types "github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/log"
 	"github.com/stretchr/testify/require"
 )
 
@@ -651,7 +653,7 @@ func TestFetchStoresAndServesSignedBatch(t *testing.T) {
 	const origin = uint64(1)
 
 	chainID := big.NewInt(int64(namespace))
-	factory, signerAddress, err := crypto.ChainSignerFactoryFromConfig(&NoOpLogger{}, testPrivateKey, "", "", opsigner.CLIConfig{})
+	factory, signerAddress, err := crypto.ChainSignerFactoryFromConfig(testlog.Logger(t, log.LevelDebug), testPrivateKey, "", "", opsigner.CLIConfig{})
 	require.NoError(t, err)
 	chainSigner := factory(chainID, common.Address{})
 
@@ -682,7 +684,7 @@ func TestFetchDropsForeignSignedBatch(t *testing.T) {
 	const origin = uint64(1)
 
 	chainID := big.NewInt(int64(namespace))
-	factory, signerAddress, err := crypto.ChainSignerFactoryFromConfig(&NoOpLogger{}, testPrivateKey, "", "", opsigner.CLIConfig{})
+	factory, signerAddress, err := crypto.ChainSignerFactoryFromConfig(testlog.Logger(t, log.LevelDebug), testPrivateKey, "", "", opsigner.CLIConfig{})
 	require.NoError(t, err)
 	chainSigner := factory(chainID, common.Address{})
 
