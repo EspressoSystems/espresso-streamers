@@ -90,16 +90,27 @@ func BlockToEspressoBatch(rollupCfg *rollup.Config, block *types.Block) (*Espres
 	}, nil
 }
 
-// CreateEspressoBatchUnmarshaler returns a function that can be used to
-// unmarshal an Espresso transaction into an EspressoBatch.
-// The signer address is recovered from the signature and stored on the batch
-// for later verification in CheckBatch (two-phase verification).
-func CreateEspressoBatchUnmarshaler() func(data []byte, l1Finalized uint64) (*EspressoBatch, error) {
+// CreateEspressoBatchUnmarshaler validates each entry before the streamer stores
+// it, using the chain's upgrade schedule to decode the L1-info deposit.
+// A missing configuration returns a nil decoder so startup fails.
+func CreateEspressoBatchUnmarshaler(rollupCfg *rollup.Config) func(data []byte, l1Finalized uint64) (*EspressoBatch, error) {
+	if rollupCfg == nil {
+		return nil
+	}
 	return func(data []byte, l1Finalized uint64) (*EspressoBatch, error) {
-		return UnmarshalEspressoTransaction(data, l1Finalized)
+		batch, err := UnmarshalEspressoTransaction(data, l1Finalized)
+		if err != nil {
+			return nil, err
+		}
+		if err := batch.validateStructure(rollupCfg, nil); err != nil {
+			return nil, err
+		}
+		return batch, nil
 	}
 }
 
+// UnmarshalEspressoTransaction decodes the signed envelope and recovers its
+// signer. Use CreateEspressoBatchUnmarshaler for chain-aware validation.
 func UnmarshalEspressoTransaction(data []byte, l1Finalized uint64) (*EspressoBatch, error) {
 	if len(data) < crypto.SignatureLength {
 		return nil, fmt.Errorf("transaction data too short: %d bytes, need at least %d", len(data), crypto.SignatureLength)
@@ -136,44 +147,54 @@ func UnmarshalEspressoTransaction(data []byte, l1Finalized uint64) (*EspressoBat
 	return &batch, nil
 }
 
-// NOTE: This function MUST guarantee no transient errors. It is allowed to fail only on
-// invalid batches or in case of misconfiguration of the batcher, in which case it should fail
-// for all batches.
-func (b *EspressoBatch) ToBlock(rollupCfg *rollup.Config) (*types.Block, error) {
-	// The produced block must round-trip through BlockToSingularBatch when the channel
-	// manager encodes it, so enforce that function's requirements up front, plus
-	// consistency between the header and the batch body it claims to describe.
+// validateStructure checks the batch independently of its parent and L1 finality.
+// At intake dst is nil, so each decoded transaction can be discarded immediately.
+// ToBlock supplies one slot per sequencer transaction to keep the decoded body.
+func (b *EspressoBatch) validateStructure(rollupCfg *rollup.Config, dst types.Transactions) error {
 	if b.BatchHeader == nil {
-		return nil, fmt.Errorf("batch has no header")
+		return fmt.Errorf("batch has no header")
 	}
 	if b.L1InfoDeposit == nil || !b.L1InfoDeposit.IsDepositTx() {
-		return nil, fmt.Errorf("first transaction is not an L1 info deposit")
+		return fmt.Errorf("first transaction is not an L1 info deposit")
+	}
+	if b.Batch.ParentHash != b.BatchHeader.ParentHash {
+		return fmt.Errorf("batch parent hash %s does not match header parent hash %s", b.Batch.ParentHash, b.BatchHeader.ParentHash)
+	}
+	if b.Batch.Timestamp != b.BatchHeader.Time {
+		return fmt.Errorf("batch timestamp %d does not match header timestamp %d", b.Batch.Timestamp, b.BatchHeader.Time)
 	}
 	l1Info, err := derive.L1BlockInfoFromBytes(rollupCfg, b.BatchHeader.Time, b.L1InfoDeposit.Data())
 	if err != nil {
-		return nil, fmt.Errorf("could not parse the L1 info deposit: %w", err)
-	}
-	if b.Batch.ParentHash != b.BatchHeader.ParentHash {
-		return nil, fmt.Errorf("batch parent hash %s does not match header parent hash %s", b.Batch.ParentHash, b.BatchHeader.ParentHash)
-	}
-	if b.Batch.Timestamp != b.BatchHeader.Time {
-		return nil, fmt.Errorf("batch timestamp %d does not match header timestamp %d", b.Batch.Timestamp, b.BatchHeader.Time)
+		return fmt.Errorf("could not parse the L1 info deposit: %w", err)
 	}
 	if uint64(b.Batch.EpochNum) != l1Info.Number || b.Batch.EpochHash != l1Info.BlockHash {
-		return nil, fmt.Errorf("batch epoch %d (%s) does not match L1 info deposit epoch %d (%s)",
+		return fmt.Errorf("batch epoch %d (%s) does not match L1 info deposit epoch %d (%s)",
 			b.Batch.EpochNum, b.Batch.EpochHash, l1Info.Number, l1Info.BlockHash)
 	}
 
-	// Re-insert the deposit transaction
-	txs := []*types.Transaction{b.L1InfoDeposit}
 	for i, opaqueTx := range b.Batch.Transactions {
 		var tx types.Transaction
-		err := tx.UnmarshalBinary(opaqueTx)
-		if err != nil {
-			return nil, fmt.Errorf("could not decode tx %d: %w", i, err)
+		if err := tx.UnmarshalBinary(opaqueTx); err != nil {
+			return fmt.Errorf("could not decode tx %d: %w", i, err)
 		}
-		txs = append(txs, &tx)
+		if tx.IsDepositTx() {
+			return fmt.Errorf("unexpected embedded deposit at tx %d", i)
+		}
+		if dst != nil {
+			dst[i] = &tx
+		}
 	}
+	return nil
+}
+
+// ToBlock reconstructs the selected batch with its original header. It performs
+// no I/O and must only fail for malformed data or a misconfigured rollup.
+func (b *EspressoBatch) ToBlock(rollupCfg *rollup.Config) (*types.Block, error) {
+	txs := make(types.Transactions, 1+len(b.Batch.Transactions))
+	if err := b.validateStructure(rollupCfg, txs[1:]); err != nil {
+		return nil, err
+	}
+	txs[0] = b.L1InfoDeposit
 	return types.NewBlockWithHeader(b.BatchHeader).WithBody(types.Body{
 		Transactions: txs,
 	}), nil

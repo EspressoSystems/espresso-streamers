@@ -15,15 +15,20 @@ import (
 	"github.com/ethereum-optimism/optimism/op-service/crypto"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
 	opsigner "github.com/ethereum-optimism/optimism/op-service/signer"
+	"github.com/ethereum-optimism/optimism/op-service/testutils"
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
 	geth_types "github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/stretchr/testify/require"
 )
 
 // testPrivateKey is the batcher key the ported tests sign with, carried over from
 // the pre-v2 suite so signer addresses stay comparable across the two.
 const testPrivateKey = "59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d"
+
+// Use a post-Ecotone L1-info deposit to exercise the configured fork schedule.
+var testRollupConfig = &rollup.Config{BlockTime: 1, EcotoneTime: new(uint64)}
 
 // newTestStreamer builds a Streamer over a MockStreamerSource, anchored at
 // originBatchPos. The mock resolves that position's hash to
@@ -42,7 +47,7 @@ func newTestStreamer(t *testing.T, namespace uint64, batcher common.Address, ori
 		state,
 		batchAuthenticatorAddr,
 		namespace,
-		derivation.CreateEspressoBatchUnmarshaler(),
+		derivation.CreateEspressoBatchUnmarshaler(testRollupConfig),
 		func(context.Context) (*eth.SyncStatus, error) { return state.SyncStatus(), nil },
 		time.Second,
 		50*time.Millisecond,
@@ -59,12 +64,8 @@ func newTestStreamer(t *testing.T, namespace uint64, batcher common.Address, ori
 // header hash. The mock's own CreateEspressoTxnData helpers cannot do this - they
 // derive a batch's parent from its own height - so chaining is done here.
 //
-// The L1 origin is written into the info deposit as well as the batch body. That
-// matters for identity: EspressoBatch.Hash() covers only BatchHeader and
-// L1InfoDeposit, so without it two batches differing solely in declared origin would
-// hash identically and the store would treat the second as a duplicate. Real batches
-// carry the origin in the deposit's calldata, so distinct origins really do produce
-// distinct hashes.
+// Mirror the L1 origin in the info deposit so distinct origins also produce
+// distinct batch hashes.
 func chainedBatch(l2Number uint64, parentHash common.Hash, signer common.Address, originNumber uint64) *derivation.EspressoBatch {
 	return &derivation.EspressoBatch{
 		BatchHeader: &geth_types.Header{
@@ -96,13 +97,20 @@ func TestNewStreamerValidation(t *testing.T) {
 		p func(context.Context) (*eth.SyncStatus, error), interval time.Duration) error {
 		_, err := NewStreamer(
 			context.Background(), state, state, l2, lc, authAddr, 1,
-			derivation.CreateEspressoBatchUnmarshaler(), p, interval, time.Second, new(NoOpLogger), 0, 1,
+			derivation.CreateEspressoBatchUnmarshaler(testRollupConfig), p, interval, time.Second, new(NoOpLogger), 0, 1,
 		)
 		return err
 	}
 
 	t.Run("valid", func(t *testing.T) {
 		require.NoError(t, newWith(batchAuthenticatorAddr, state, state, poller, time.Second))
+	})
+	t.Run("missing rollup configuration", func(t *testing.T) {
+		_, err := NewStreamer(
+			context.Background(), state, state, state, state, batchAuthenticatorAddr, 1,
+			derivation.CreateEspressoBatchUnmarshaler(nil), poller, time.Second, time.Second, new(NoOpLogger), 0, 1,
+		)
+		require.ErrorContains(t, err, "batch decoder")
 	})
 	t.Run("zero BatchAuthenticator address", func(t *testing.T) {
 		require.ErrorContains(t, newWith(common.Address{}, state, state, poller, time.Second), "BatchAuthenticator address must be set")
@@ -344,7 +352,7 @@ func TestCheckBatchPastAtOrBelowFinalizedL2(t *testing.T) {
 func acceptedBatch(t *testing.T, s *Streamer, l2Number uint64, parentHash common.Hash) *derivation.EspressoBatch {
 	t.Helper()
 	b := chainedBatch(l2Number, parentHash, common.Address{}, 1)
-	s.store.insert(b, BatchAccept)
+	s.store.insert(candidatePosition{hotShotHeight: l2Number}, b, BatchAccept)
 	return b
 }
 
@@ -395,11 +403,11 @@ func TestStoreKeepsCompetingCandidatesWithSameParent(t *testing.T) {
 
 	bad := chainedBatch(origin+1, parent, batcher, badOrigin)
 	bad.L1Finalized = l1Finalized
-	streamer.store.insert(bad, BatchUndecided)
+	streamer.store.insert(candidatePosition{hotShotHeight: 10}, bad, BatchUndecided)
 
 	good := chainedBatch(origin+1, parent, batcher, goodOrigin)
 	good.L1Finalized = l1Finalized
-	streamer.store.insert(good, BatchUndecided)
+	streamer.store.insert(candidatePosition{hotShotHeight: 11}, good, BatchUndecided)
 
 	require.Equal(t, 2, storeTotal(streamer), "both candidates must be retained")
 
@@ -409,7 +417,31 @@ func TestStoreKeepsCompetingCandidatesWithSameParent(t *testing.T) {
 	require.Equal(t, good.Hash(), got.Hash())
 }
 
-func TestStoreIgnoresDuplicateBatchHash(t *testing.T) {
+func TestStoreWaitsThenRejectsOnlyTheFirstSameHashCandidate(t *testing.T) {
+	ctx := context.Background()
+	batcher := common.HexToAddress("0x1111")
+	_, streamer := newTestStreamer(t, 42, batcher, 1)
+	parent := createHashFromHeight(1)
+
+	// A different signer claims the same header and L1-info deposit but
+	// supplies different transactions. The batch hash covers neither difference.
+	first := chainedBatch(2, parent, common.HexToAddress("0x2222"), 1)
+	tx, err := geth_types.NewTx(&geth_types.LegacyTx{Nonce: 1}).MarshalBinary()
+	require.NoError(t, err)
+	first.Batch.Transactions = append(first.Batch.Transactions, tx)
+	second := chainedBatch(2, parent, batcher, 1)
+	first.L1Finalized, second.L1Finalized = 1, 1
+	require.Equal(t, first.Hash(), second.Hash())
+
+	streamer.store.insert(candidatePosition{hotShotHeight: 10, txIndex: 2}, first, BatchUndecided)
+	streamer.store.insert(candidatePosition{hotShotHeight: 10, txIndex: 5}, second, BatchAccept)
+	require.Nil(t, streamer.Peek(ctx), "the first entry is still waiting for finality")
+
+	streamer.pollForFinality(ctx)
+	require.Same(t, second, streamer.Peek(ctx), "rejecting the first signer must leave the second entry available")
+}
+
+func TestStoreDeduplicatesOnlySamePosition(t *testing.T) {
 	const origin = uint64(1)
 	_, streamer := newTestStreamer(t, 42, common.Address{}, origin)
 	parent := createHashFromHeight(origin)
@@ -418,26 +450,45 @@ func TestStoreIgnoresDuplicateBatchHash(t *testing.T) {
 	again := chainedBatch(origin+1, parent, common.Address{}, 1)
 	require.Equal(t, first.Hash(), again.Hash(), "same contents must hash the same")
 
-	streamer.store.insert(first, BatchAccept)
-	streamer.store.insert(again, BatchAccept)
+	pos := candidatePosition{hotShotHeight: 10}
+	streamer.store.insert(pos, first, BatchUndecided)
+	streamer.store.insert(pos, again, BatchAccept)
+	require.Equal(t, 1, storeTotal(streamer))
+	got, validity := streamer.store.peek()
+	require.Same(t, first, got.batch)
+	require.Equal(t, BatchUndecided, validity, "re-fetching must preserve the cached verdict")
 
-	require.Equal(t, 1, storeTotal(streamer), "an identical batch must not be stored twice")
+	// The same bytes submitted again get their own verdict.
+	streamer.store.insert(candidatePosition{hotShotHeight: 11}, again, BatchUndecided)
+	require.Equal(t, 2, storeTotal(streamer))
+	streamer.store.setValidity(got, BatchAccept)
+	require.Same(t, first, streamer.Peek(context.Background()))
+	streamer.store.remove(got)
+	next, validity := streamer.store.peek()
+	require.Same(t, again, next.batch)
+	require.Equal(t, BatchUndecided, validity)
+}
+
+func TestStoreIgnoresStaleChecksAfterRefetch(t *testing.T) {
+	_, streamer := newTestStreamer(t, 42, common.Address{}, 1)
+	store := streamer.store
+	pos := candidatePosition{hotShotHeight: 10}
+	first := chainedBatch(2, store.tip(), common.Address{}, 1)
+	store.insert(pos, first, BatchUndecided)
+	pending, _ := store.peek()
+	store.remove(pending)
+
+	refetched := chainedBatch(2, store.tip(), common.Address{}, 1)
+	store.insert(pos, refetched, BatchUndecided)
+	store.setValidity(pending, BatchAccept)
+	store.remove(pending)
+
+	got, validity := store.peek()
+	require.Same(t, refetched, got.batch)
+	require.Equal(t, BatchUndecided, validity)
 }
 
 // storeTotal reads the store's batch count under its lock.
-// peekBatch returns just the batch from the store's peek, discarding the verdict.
-func peekBatch(s *Streamer) *derivation.EspressoBatch {
-	batch, _ := s.store.peek()
-	return batch
-}
-
-// storeValidity reads the verdict the store recorded for a batch, under its lock.
-func storeValidity(s *Streamer, batch *derivation.EspressoBatch) BatchValidity {
-	s.store.mu.RLock()
-	defer s.store.mu.RUnlock()
-	return s.store.batches[batch.Number()][batch.Hash()].validity
-}
-
 func storeTotal(s *Streamer) int {
 	s.store.mu.RLock()
 	defer s.store.mu.RUnlock()
@@ -470,10 +521,10 @@ func TestStoreOutOfOrderInsertsServedInOrder(t *testing.T) {
 	first := chainedBatch(origin+1, createHashFromHeight(origin), common.Address{}, 1)
 	second := chainedBatch(origin+2, first.BatchHeader.Hash(), common.Address{}, 1)
 
-	streamer.store.insert(second, BatchAccept)
+	streamer.store.insert(candidatePosition{hotShotHeight: 10}, second, BatchAccept)
 	require.Nil(t, streamer.Peek(ctx), "the later batch must not be served early")
 
-	streamer.store.insert(first, BatchAccept)
+	streamer.store.insert(candidatePosition{hotShotHeight: 11}, first, BatchAccept)
 	require.Equal(t, first.Hash(), streamer.Peek(ctx).Hash())
 	streamer.AdvancePosition()
 	require.Equal(t, second.Hash(), streamer.Peek(ctx).Hash())
@@ -555,7 +606,7 @@ func TestPruneNeverPassesTheCursor(t *testing.T) {
 	_, streamer := newTestStreamer(t, 42, common.Address{}, origin)
 
 	parked := chainedBatch(origin+1, createHashFromHeight(origin), common.Address{}, 1)
-	streamer.store.insert(parked, BatchUndecided)
+	streamer.store.insert(candidatePosition{}, parked, BatchUndecided)
 
 	streamer.store.advanceOnFinalization(origin + 3) // finality overtakes the stalled cursor
 
@@ -563,7 +614,7 @@ func TestPruneNeverPassesTheCursor(t *testing.T) {
 	require.Equal(t, origin, streamer.store.finalizedL2(),
 		"the watermark must cap at cursor-1 so the parked batch is not verdicted Past")
 	got, _ := streamer.store.peek()
-	require.NotNil(t, got, "peek must still see the parked candidate")
+	require.Same(t, parked, got.batch, "peek must still see the parked candidate")
 }
 
 func TestStoreRemovePreservesHotShotOrder(t *testing.T) {
@@ -571,20 +622,24 @@ func TestStoreRemovePreservesHotShotOrder(t *testing.T) {
 	_, streamer := newTestStreamer(t, 42, common.Address{}, origin)
 	parent := createHashFromHeight(origin)
 
-	// Three competitors for one slot, distinguished by their declared L1 origin.
-	var inserted []*derivation.EspressoBatch
-	for _, o := range []uint64{10, 11, 12} {
-		b := chainedBatch(origin+1, parent, common.Address{}, o)
-		streamer.store.insert(b, BatchAccept)
-		inserted = append(inserted, b)
+	// Reconstruct older entries after newer ones have already been cached.
+	positions := []candidatePosition{
+		{hotShotHeight: 500, txIndex: 2},
+		{hotShotHeight: 500, txIndex: 5},
+		{hotShotHeight: 501, txIndex: 0},
+	}
+	for i := len(positions) - 1; i >= 0; i-- {
+		b := chainedBatch(origin+1, parent, common.Address{}, uint64(i+1))
+		streamer.store.insert(positions[i], b, BatchAccept)
 	}
 
-	// Dropping the head must promote the next in order, not swap the last one in.
-	streamer.store.remove(inserted[0])
-	require.Equal(t, inserted[1].Hash(), peekBatch(streamer).Hash())
-
-	streamer.store.remove(inserted[1])
-	require.Equal(t, inserted[2].Hash(), peekBatch(streamer).Hash())
+	for i, pos := range positions {
+		got, _ := streamer.store.peek()
+		require.Equal(t, pos, got.position)
+		require.Equal(t, uint64(i+1), got.batch.L1Origin().Number)
+		streamer.store.remove(got)
+	}
+	require.Zero(t, storeTotal(streamer))
 }
 
 func TestStoreAdvanceWithoutPeekIsANoOp(t *testing.T) {
@@ -611,7 +666,7 @@ func TestAdvanceAfterWithheldPeekDoesNotMoveTip(t *testing.T) {
 
 	batch := chainedBatch(origin+1, createHashFromHeight(origin), batcher, 50)
 	batch.L1Finalized = 80
-	streamer.store.insert(batch, BatchUndecided)
+	streamer.store.insert(candidatePosition{}, batch, BatchUndecided)
 
 	before := streamer.store.tip()
 	require.Nil(t, streamer.Peek(context.Background()), "an undecided batch must not be served")
@@ -631,7 +686,7 @@ func TestAdvanceWithoutPeekLeavesStoreRecoverable(t *testing.T) {
 	streamer.AdvancePosition() // nothing was peeked
 
 	batch := chainedBatch(origin+1, createHashFromHeight(origin), common.Address{}, 1)
-	streamer.store.insert(batch, BatchAccept)
+	streamer.store.insert(candidatePosition{}, batch, BatchAccept)
 
 	got := streamer.Peek(context.Background())
 	require.NotNil(t, got, "a stale advance must leave the store recoverable")
@@ -642,6 +697,25 @@ func TestAdvanceWithoutPeekLeavesStoreRecoverable(t *testing.T) {
 // Fetch path
 // -----------------------------------------------------------------------------
 
+func fetchSigner(t *testing.T, namespace uint64) (common.Address, crypto.ChainSigner) {
+	t.Helper()
+	factory, signer, err := crypto.ChainSignerFactoryFromConfig(&NoOpLogger{}, testPrivateKey, "", "", opsigner.CLIConfig{})
+	require.NoError(t, err)
+	return signer, factory(new(big.Int).SetUint64(namespace), common.Address{})
+}
+
+// Fetch tests use a real L1-info deposit so they exercise the OP decoder.
+func fetchBatch(t *testing.T, parent uint64, signer common.Address) *derivation.EspressoBatch {
+	t.Helper()
+	batch := chainedBatch(parent+1, createHashFromHeight(parent), signer, 1)
+	batch.BatchHeader.Time = batch.Batch.Timestamp
+	l1 := &testutils.MockBlockInfo{InfoNum: 1, InfoHash: batch.Batch.EpochHash, InfoBaseFee: big.NewInt(1)}
+	deposit, err := derive.L1InfoDeposit(testRollupConfig, params.MergedTestChainConfig, eth.SystemConfig{}, 0, l1, batch.Batch.Timestamp)
+	require.NoError(t, err)
+	batch.L1InfoDeposit = geth_types.NewTx(deposit)
+	return batch
+}
+
 // TestFetchStoresAndServesSignedBatch drives the real path: a signed Espresso
 // transaction in a HotShot block is fetched, unmarshalled, authorized, stored, and
 // served by Peek.
@@ -650,28 +724,108 @@ func TestFetchStoresAndServesSignedBatch(t *testing.T) {
 	const namespace = uint64(42)
 	const origin = uint64(1)
 
-	chainID := big.NewInt(int64(namespace))
-	factory, signerAddress, err := crypto.ChainSignerFactoryFromConfig(&NoOpLogger{}, testPrivateKey, "", "", opsigner.CLIConfig{})
-	require.NoError(t, err)
-	chainSigner := factory(chainID, common.Address{})
-
+	signerAddress, chainSigner := fetchSigner(t, namespace)
 	state, streamer := newTestStreamer(t, namespace, signerAddress, origin)
 
 	// The batch's L1 origin must be finalized and hash-match what the mock L1 reports.
-	batch := chainedBatch(origin+1, createHashFromHeight(origin), signerAddress, 1)
+	batch := fetchBatch(t, origin, signerAddress)
 	txn := createEspressoTransaction(ctx, batch, namespace, chainSigner)
-	state.AddEspressoTransactionData(0, namespace, createTransactionsInBlock(txn))
+	// A malformed transaction between two submissions must not shift their indices.
+	block := createTransactionsInBlock(txn)
+	block.Transactions = append(block.Transactions, nil, txn.Payload)
+	state.AddEspressoTransactionData(1, namespace, block)
 
 	// One poll iteration, driven directly so the test does not race a ticker.
 	streamer.pollForFinality(ctx)
-	_, err = streamer.fetchEspressoTransactions(ctx)
+	_, err := streamer.fetchEspressoTransactions(ctx)
 	require.NoError(t, err)
 
 	got := streamer.Peek(ctx)
 	require.NotNil(t, got, "the signed batch should have been stored and accepted")
 	require.Equal(t, batch.Number(), got.Number())
 	require.Equal(t, signerAddress, got.SignerAddress, "signer is recovered from the signature")
-	require.Equal(t, BatchAccept, storeValidity(streamer, got), "Peek must only serve accepted batches")
+	first, validity := streamer.store.peek()
+	require.Same(t, got, first.batch)
+	require.Equal(t, BatchAccept, validity, "Peek must only serve accepted batches")
+	require.Equal(t, candidatePosition{hotShotHeight: 1, txIndex: 0}, first.position)
+	streamer.store.remove(first)
+	second, _ := streamer.store.peek()
+	require.Equal(t, candidatePosition{hotShotHeight: 1, txIndex: 2}, second.position)
+}
+
+func TestFetchDropsMalformedCandidatesBeforeFinality(t *testing.T) {
+	ctx := context.Background()
+	const namespace, origin = 42, 1
+	signer, chainSigner := fetchSigner(t, namespace)
+	good := fetchBatch(t, origin, signer)
+	goodTx := createEspressoTransaction(ctx, good, namespace, chainSigner)
+	deposit, err := good.L1InfoDeposit.MarshalBinary()
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name       string
+		breakBatch func(*derivation.EspressoBatch)
+	}{
+		{"header and batch disagree on parent", func(b *derivation.EspressoBatch) { b.Batch.ParentHash[0] ^= 1 }},
+		{"header and batch disagree on time", func(b *derivation.EspressoBatch) { b.Batch.Timestamp++ }},
+		{"wrong origin number", func(b *derivation.EspressoBatch) { b.Batch.EpochNum++ }},
+		{"wrong origin hash", func(b *derivation.EspressoBatch) { b.Batch.EpochHash[0] ^= 1 }},
+		{"invalid L1 info", func(b *derivation.EspressoBatch) {
+			b.L1InfoDeposit = geth_types.NewTx(&geth_types.DepositTx{Data: []byte{1}})
+		}},
+		{"empty transaction", func(b *derivation.EspressoBatch) { b.Batch.Transactions = append(b.Batch.Transactions, nil) }},
+		{"malformed transaction", func(b *derivation.EspressoBatch) { b.Batch.Transactions = append(b.Batch.Transactions, []byte{0xff}) }},
+		{"embedded deposit", func(b *derivation.EspressoBatch) { b.Batch.Transactions = append(b.Batch.Transactions, deposit) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state, streamer := newTestStreamer(t, namespace, signer, origin)
+			bad := fetchBatch(t, origin, signer)
+			tc.breakBatch(bad)
+			block := createTransactionsInBlock(createEspressoTransaction(ctx, bad, namespace, chainSigner))
+			block.Transactions = append(block.Transactions, goodTx.Payload)
+			state.AddEspressoTransactionData(1, namespace, block)
+
+			// Both entries are signed and claim the same header. Only the
+			// well-formed one may wait in the store for the first L1 poll.
+			_, err := streamer.fetchEspressoTransactions(ctx)
+			require.NoError(t, err)
+			require.Equal(t, 1, storeTotal(streamer))
+			got, verdict := streamer.store.peek()
+			require.Equal(t, candidatePosition{hotShotHeight: 1, txIndex: 1}, got.position)
+			require.Equal(t, BatchUndecided, verdict)
+
+			streamer.pollForFinality(ctx)
+			require.Same(t, got.batch, streamer.Peek(ctx))
+			selected, err := got.batch.ToBlock(testRollupConfig)
+			require.NoError(t, err)
+			require.Equal(t, good.BatchHeader.Hash(), selected.Hash())
+		})
+	}
+}
+
+func TestFetchKeepsCandidateForAnotherParent(t *testing.T) {
+	ctx := context.Background()
+	const namespace, origin = 42, 1
+	signer, chainSigner := fetchSigner(t, namespace)
+	state, streamer := newTestStreamer(t, namespace, signer, origin)
+
+	// The header and batch agree, but the parent is on another fork.
+	parent := createL2BlockRef(origin, state.FinalizedL1)
+	parent.Hash[0] ^= 1
+	batch := fetchBatch(t, origin, signer)
+	batch.BatchHeader.ParentHash, batch.Batch.ParentHash = parent.Hash, parent.Hash
+	txn := createEspressoTransaction(ctx, batch, namespace, chainSigner)
+	state.AddEspressoTransactionData(1, namespace, createTransactionsInBlock(txn))
+
+	streamer.pollForFinality(ctx)
+	_, err := streamer.fetchEspressoTransactions(ctx)
+	require.NoError(t, err)
+	require.Nil(t, streamer.Peek(ctx))
+
+	streamer.SetBatchPosition(parent)
+	got := streamer.Peek(ctx)
+	require.NotNil(t, got)
+	require.Equal(t, batch.BatchHeader.Hash(), got.BatchHeader.Hash())
 }
 
 // TestFetchDropsForeignSignedBatch is the same path with a batch signed by a key that
@@ -681,22 +835,19 @@ func TestFetchDropsForeignSignedBatch(t *testing.T) {
 	const namespace = uint64(42)
 	const origin = uint64(1)
 
-	chainID := big.NewInt(int64(namespace))
-	factory, signerAddress, err := crypto.ChainSignerFactoryFromConfig(&NoOpLogger{}, testPrivateKey, "", "", opsigner.CLIConfig{})
-	require.NoError(t, err)
-	chainSigner := factory(chainID, common.Address{})
+	signerAddress, chainSigner := fetchSigner(t, namespace)
 
 	// Authorize a different address than the one signing.
 	authorized := common.HexToAddress("0x9999999999999999999999999999999999999999")
 	require.NotEqual(t, authorized, signerAddress)
 	state, streamer := newTestStreamer(t, namespace, authorized, origin)
 
-	batch := chainedBatch(origin+1, createHashFromHeight(origin), signerAddress, 1)
+	batch := fetchBatch(t, origin, signerAddress)
 	txn := createEspressoTransaction(ctx, batch, namespace, chainSigner)
 	state.AddEspressoTransactionData(0, namespace, createTransactionsInBlock(txn))
 
 	streamer.pollForFinality(ctx)
-	_, err = streamer.fetchEspressoTransactions(ctx)
+	_, err := streamer.fetchEspressoTransactions(ctx)
 	require.NoError(t, err)
 
 	require.Nil(t, streamer.Peek(ctx), "a batch signed by an unauthorized key must be dropped")
@@ -760,7 +911,7 @@ func TestFinalityTickIgnoresUnverifiableL2Height(t *testing.T) {
 	boundedL2 := &boundedL2Client{MockStreamerSource: state, head: 50}
 	streamer, err := NewStreamer(
 		context.Background(), state, state, boundedL2, state, batchAuthenticatorAddr, 42,
-		derivation.CreateEspressoBatchUnmarshaler(),
+		derivation.CreateEspressoBatchUnmarshaler(testRollupConfig),
 		func(context.Context) (*eth.SyncStatus, error) { return state.SyncStatus(), nil },
 		time.Second, time.Second, new(NoOpLogger), 0, origin,
 	)
@@ -920,7 +1071,7 @@ func TestFallbackHotshotPosStartsAtStreamerOrigin(t *testing.T) {
 	state := NewMockStreamerSource()
 	streamer, err := NewStreamer(
 		context.Background(), state, state, state, state, batchAuthenticatorAddr, 42,
-		derivation.CreateEspressoBatchUnmarshaler(),
+		derivation.CreateEspressoBatchUnmarshaler(testRollupConfig),
 		func(context.Context) (*eth.SyncStatus, error) { return state.SyncStatus(), nil },
 		time.Second, time.Second, new(NoOpLogger), originHotShotPos, 1,
 	)
@@ -986,7 +1137,7 @@ func newPollCountingStreamer(t *testing.T) (*MockStreamerSource, *Streamer, *ato
 
 	streamer, err := NewStreamer(
 		context.Background(), state, state, state, state, batchAuthenticatorAddr, 1,
-		derivation.CreateEspressoBatchUnmarshaler(), poller, time.Millisecond, time.Millisecond, new(NoOpLogger), 0, 1,
+		derivation.CreateEspressoBatchUnmarshaler(testRollupConfig), poller, time.Millisecond, time.Millisecond, new(NoOpLogger), 0, 1,
 	)
 	require.NoError(t, err)
 
@@ -1027,7 +1178,7 @@ func TestStreamerPrimesFinalityBeforeStart(t *testing.T) {
 
 	streamer, err := NewStreamer(
 		context.Background(), state, state, state, state, batchAuthenticatorAddr, 1,
-		derivation.CreateEspressoBatchUnmarshaler(),
+		derivation.CreateEspressoBatchUnmarshaler(testRollupConfig),
 		func(context.Context) (*eth.SyncStatus, error) { return state.SyncStatus(), nil },
 		time.Millisecond, time.Millisecond, new(NoOpLogger), 0, 1,
 	)

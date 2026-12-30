@@ -8,19 +8,34 @@ import (
 	"github.com/ethereum/go-ethereum/log"
 )
 
-// storedBatch is a batch plus the bookkeeping the store owns: the order Espresso
-// delivered it in, which breaks fork ties that map iteration cannot, and the last
-// verdict reached about it.
+// candidatePosition identifies an entry in this streamer's Espresso namespace.
+// Re-fetching an entry preserves its position. Resubmitting it creates a new one.
+type candidatePosition struct {
+	hotShotHeight uint64
+	txIndex       uint64
+}
+
+func (p candidatePosition) before(other candidatePosition) bool {
+	if p.hotShotHeight != other.hotShotHeight {
+		return p.hotShotHeight < other.hotShotHeight
+	}
+	return p.txIndex < other.txIndex
+}
+
 type storedBatch struct {
 	batch    *derivation.EspressoBatch
-	order    uint64
 	validity BatchValidity
 }
 
+// peekedBatch keeps the position and the exact batch being checked outside the lock.
+type peekedBatch struct {
+	position candidatePosition
+	batch    *derivation.EspressoBatch
+}
+
 type batchStore struct {
-	// batches maps L2 block number -> block hash -> the batch for that block. More
-	// than one entry at a number means competing candidates for that slot.
-	batches map[uint64]map[common.Hash]storedBatch
+	// Competing entries at an L2 height can claim the same block hash.
+	batches map[uint64]map[candidatePosition]storedBatch
 
 	mu           sync.RWMutex
 	nextBatchPos uint64
@@ -29,7 +44,7 @@ type batchStore struct {
 	tipHash common.Hash
 	// lastPeeked is the batch most recently returned by peek, remembered so advance
 	// can promote exactly that batch to the tip rather than re-selecting it.
-	lastPeeked *derivation.EspressoBatch
+	lastPeeked peekedBatch
 
 	// lastFinalizedL2 is the store's prune-and-reject watermark. It tracks the
 	// finalized L2 height but never passes the cursor so it may lag actual
@@ -40,17 +55,16 @@ type batchStore struct {
 
 func newBatchStore(nextBatchPos uint64, tipHash common.Hash, logger log.Logger) *batchStore {
 	return &batchStore{
-		batches:      make(map[uint64]map[common.Hash]storedBatch),
+		batches:      make(map[uint64]map[candidatePosition]storedBatch),
 		nextBatchPos: nextBatchPos,
 		tipHash:      tipHash,
 		log:          logger,
 	}
 }
 
-func (s *batchStore) insert(batch *derivation.EspressoBatch, validity BatchValidity) {
+func (s *batchStore) insert(pos candidatePosition, batch *derivation.EspressoBatch, validity BatchValidity) {
 	num := batch.Number()
 	parentHash := batch.BatchHeader.ParentHash
-	hash := batch.Hash()
 
 	// Every log below is emitted after unlocking, deliberately: this runs once per batch
 	// off the HotShot loop, and peek takes the same write lock, so a log write held under
@@ -63,56 +77,44 @@ func (s *batchStore) insert(batch *derivation.EspressoBatch, validity BatchValid
 		return
 	}
 
-	if s.batches[num] == nil {
-		s.batches[num] = make(map[common.Hash]storedBatch)
+	candidates := s.batches[num]
+	if candidates == nil {
+		candidates = make(map[candidatePosition]storedBatch)
+		s.batches[num] = candidates
 	}
-	// Filter duplicate hashes
-	if _, exists := s.batches[num][hash]; exists {
+	// A repeated read must not overwrite the verdict already stored for this entry.
+	if _, exists := candidates[pos]; exists {
 		s.mu.Unlock()
-		s.log.Info(
-			"ignoring duplicate batch",
-			"batchNr", num,
-			"hash", hash,
-			"parentHash", parentHash,
-		)
 		return
 	}
-	// Keep track of order they came if different hashes for same batch
-	var order uint64
-	for _, candidate := range s.batches[num] {
-		if candidate.order >= order {
-			order = candidate.order + 1
-		}
-	}
-	s.batches[num][hash] = storedBatch{batch: batch, order: order, validity: validity}
-	candidates := len(s.batches[num])
+	candidates[pos] = storedBatch{batch: batch, validity: validity}
+	count := len(candidates)
 	s.mu.Unlock()
 
 	s.log.Info(
 		"stored batch",
 		"batchNr", num,
-		"hash", hash,
+		"hotShotHeight", pos.hotShotHeight,
+		"txIndex", pos.txIndex,
 		"parentHash", parentHash,
 		"validity", validity,
-		"candidates", candidates,
+		"candidates", count,
 	)
 }
 
-// peek returns the batch at the current position that extends the tracked tip and the
-// last verdict about it, remembering the batch so advance can promote it without the
-// caller naming it - hence the write lock. A nil batch comes with a meaningless
-// verdict: BatchDrop is the zero value, not a judgement.
-func (s *batchStore) peek() (*derivation.EspressoBatch, BatchValidity) {
+// peek remembers the earliest entry extending the tip for a later advance.
+// When no entry matches, the batch is nil and the verdict is unused.
+func (s *batchStore) peek() (peekedBatch, BatchValidity) {
 	// As in insert, logs are emitted after unlocking so they do not hold off the inserts
 	// coming from the HotShot loop.
 	s.mu.Lock()
 
-	s.lastPeeked = nil
+	s.lastPeeked = peekedBatch{}
 
 	candidates := s.batches[s.nextBatchPos]
 	if len(candidates) == 0 {
 		s.mu.Unlock()
-		return nil, BatchDrop
+		return peekedBatch{}, BatchDrop
 	}
 	// Unreachable by construction, so fail closed rather than picking a fork by map
 	// iteration order: serving an arbitrary fork is far worse than serving nothing.
@@ -124,17 +126,18 @@ func (s *batchStore) peek() (*derivation.EspressoBatch, BatchValidity) {
 			"blockNr", blockNr,
 			"candidates", count,
 		)
-		return nil, BatchDrop
+		return peekedBatch{}, BatchDrop
 	}
 	// Earliest in Espresso order among the candidates extending the tip wins.
-	// We keep track of the order from Espresso
-	var next storedBatch
-	for _, candidate := range candidates {
+	var next peekedBatch
+	var validity BatchValidity
+	for pos, candidate := range candidates {
 		if candidate.batch.BatchHeader.ParentHash != s.tipHash {
 			continue
 		}
-		if next.batch == nil || candidate.order < next.order {
-			next = candidate
+		if next.batch == nil || pos.before(next.position) {
+			next = peekedBatch{position: pos, batch: candidate.batch}
+			validity = candidate.validity
 		}
 	}
 	if next.batch == nil {
@@ -146,34 +149,32 @@ func (s *batchStore) peek() (*derivation.EspressoBatch, BatchValidity) {
 			"tip", tip,
 			"candidates", count,
 		)
-		return nil, BatchDrop
+		return peekedBatch{}, BatchDrop
 	}
-	s.lastPeeked = next.batch
+	s.lastPeeked = next
 	s.mu.Unlock()
-	return next.batch, next.validity
+	return next, validity
 }
 
-// setValidity records a fresh verdict, ignoring a batch the store no longer holds
-// because a prune or a remove raced the re-check. A verdict other than BatchAccept
-// also withdraws the batch as advance's candidate, since peek stamps lastPeeked before
-// the caller has judged what it handed back.
-func (s *batchStore) setValidity(batch *derivation.EspressoBatch, validity BatchValidity) {
-	num := batch.Number()
-	hash := batch.Hash()
+// setValidity updates only the instance that was checked. The same position
+// may have been removed and re-fetched while the check ran.
+func (s *batchStore) setValidity(candidate peekedBatch, validity BatchValidity) {
+	num := candidate.batch.Number()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if validity != BatchAccept && s.lastPeeked == batch {
-		s.lastPeeked = nil
+	if validity != BatchAccept && s.lastPeeked == candidate {
+		s.lastPeeked = peekedBatch{}
 	}
 
-	entry, ok := s.batches[num][hash]
-	if !ok {
+	candidates := s.batches[num]
+	entry := candidates[candidate.position]
+	if entry.batch != candidate.batch {
 		return
 	}
 	entry.validity = validity
-	s.batches[num][hash] = entry
+	candidates[candidate.position] = entry
 }
 
 // finalizedL2 returns the highest L2 block number known to be finalized. Batches at
@@ -195,20 +196,23 @@ func (s *batchStore) tip() common.Hash {
 // remove evicts a single batch that has been decided invalid, so Peek does not
 // re-check it on every call. The other candidates at this height are left in place -
 // evicting the one Peek just picked is what lets it fall through to the next.
-func (s *batchStore) remove(batch *derivation.EspressoBatch) {
-	num := batch.Number()
-	hash := batch.Hash()
+func (s *batchStore) remove(candidate peekedBatch) {
+	num := candidate.batch.Number()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	delete(s.batches[num], hash)
-	if len(s.batches[num]) == 0 {
+	candidates := s.batches[num]
+	if candidates[candidate.position].batch != candidate.batch {
+		return
+	}
+	delete(candidates, candidate.position)
+	if len(candidates) == 0 {
 		delete(s.batches, num)
 	}
 	// Dropped, so it must never become the tip.
-	if s.lastPeeked == batch {
-		s.lastPeeked = nil
+	if s.lastPeeked == candidate {
+		s.lastPeeked = peekedBatch{}
 	}
 }
 
@@ -218,7 +222,7 @@ func (s *batchStore) remove(batch *derivation.EspressoBatch) {
 func (s *batchStore) advance() {
 	s.mu.Lock()
 
-	if s.lastPeeked == nil {
+	if s.lastPeeked.batch == nil {
 		blockNr, tip := s.nextBatchPos, s.tipHash
 		s.mu.Unlock()
 		s.log.Warn(
@@ -228,8 +232,8 @@ func (s *batchStore) advance() {
 		)
 		return
 	}
-	s.tipHash = s.lastPeeked.BatchHeader.Hash()
-	s.lastPeeked = nil
+	s.tipHash = s.lastPeeked.batch.BatchHeader.Hash()
+	s.lastPeeked = peekedBatch{}
 	s.nextBatchPos++
 	s.mu.Unlock()
 }
@@ -240,7 +244,7 @@ func (s *batchStore) setBatchPosition(nextBatchPos uint64, tipHash common.Hash) 
 	s.mu.Lock()
 	s.nextBatchPos = nextBatchPos
 	s.tipHash = tipHash
-	s.lastPeeked = nil
+	s.lastPeeked = peekedBatch{}
 	// A re-anchor is the consumer asserting the canonical position; a watermark at or
 	// above it is definitionally stale and would reject inserts the consumer now needs.
 	watermarkWas, lowered := s.lastFinalizedL2, false

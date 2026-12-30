@@ -120,7 +120,8 @@ func TestBatchRoundtrip(t *testing.T) {
 	)
 	require.NoError(t, err, "failed to serialize batch to Espresso transaction")
 
-	decodedBatch, err := UnmarshalEspressoTransaction(transaction.Payload, 0)
+	decode := CreateEspressoBatchUnmarshaler(defaultTestRollUpConfig)
+	decodedBatch, err := decode(transaction.Payload, 0)
 	require.NoError(t, err, "failed to deserialize Espresso transaction back to batch")
 
 	// The signer recovered from the payload signature must be the batcher.
@@ -227,5 +228,14 @@ func TestToBlockRejectsMalformedBatch(t *testing.T) {
 		b.Batch.EpochNum++
 		_, err := b.ToBlock(defaultTestRollUpConfig)
 		require.ErrorContains(t, err, "epoch")
+	})
+
+	t.Run("embedded deposit", func(t *testing.T) {
+		b := validBatch(t)
+		deposit, err := b.L1InfoDeposit.MarshalBinary()
+		require.NoError(t, err)
+		b.Batch.Transactions = append(b.Batch.Transactions, deposit)
+		_, err = b.ToBlock(defaultTestRollUpConfig)
+		require.ErrorContains(t, err, "embedded deposit")
 	})
 }

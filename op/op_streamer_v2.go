@@ -82,7 +82,8 @@ var ErrAlreadyStarted = errors.New("streamer already started")
 
 // NewStreamer builds a streamer anchored at originBatchPos, resolving that block's
 // hash from the L2 client to seed the tip it tracks. It performs that one lookup
-// before returning.
+// before returning. The decoder must reject structurally invalid entries
+// before storage (see derivation.CreateEspressoBatchUnmarshaler).
 func NewStreamer(
 	ctx context.Context,
 	espressoClient EspressoClient,
@@ -101,6 +102,9 @@ func NewStreamer(
 ) (*Streamer, error) {
 	if batchAuthenticatorAddress == (common.Address{}) {
 		return nil, fmt.Errorf("BatchAuthenticator address must be set for Espresso streamer")
+	}
+	if unmarshal == nil {
+		return nil, fmt.Errorf("a batch decoder with a rollup configuration is required")
 	}
 	if pollerFunc == nil {
 		return nil, fmt.Errorf("pollerFunc must be set: the poll loop needs a sync status source")
@@ -208,25 +212,25 @@ func (s *Streamer) Stop() {
 // batch that resolves to BatchDrop is evicted and the next candidate is considered.
 func (s *Streamer) Peek(ctx context.Context) *derivation.EspressoBatch {
 	for {
-		batch, validity := s.store.peek()
-		if batch == nil {
+		candidate, validity := s.store.peek()
+		if candidate.batch == nil {
 			return nil
 		}
 		if validity == BatchAccept {
-			return batch
+			return candidate.batch
 		}
 
 		// Undecided: retry the check that was previously blocked on L1 state.
-		validity = s.checkBatch(ctx, batch)
+		validity = s.checkBatch(ctx, candidate.batch)
 		switch validity {
 		case BatchAccept:
-			s.store.setValidity(batch, validity)
-			return batch
+			s.store.setValidity(candidate, validity)
+			return candidate.batch
 		case BatchDrop:
-			s.store.remove(batch)
+			s.store.remove(candidate)
 			continue
 		}
-		s.store.setValidity(batch, validity)
+		s.store.setValidity(candidate, validity)
 		return nil
 	}
 }
@@ -575,8 +579,10 @@ func (s *Streamer) fetchEspressoTransactions(ctx context.Context) (caughtUp bool
 		// Non-nil, validated above.
 		l1Finalized := headers[i].Header.GetL1Finalized().Number
 
-		for _, txn := range block.Transactions {
-			s.process(ctx, hotShotHeight, l1Finalized, &txn)
+		// Capture the namespace index before decoding or filtering any entries.
+		for j, txn := range block.Transactions {
+			pos := candidatePosition{hotShotHeight: hotShotHeight, txIndex: uint64(j)}
+			s.process(ctx, pos, l1Finalized, &txn)
 		}
 	}
 
@@ -584,10 +590,10 @@ func (s *Streamer) fetchEspressoTransactions(ctx context.Context) (caughtUp bool
 	return false, nil
 }
 
-func (s *Streamer) process(ctx context.Context, hotShotHeight uint64, l1Finalized uint64, txn *espressoCommon.Transaction) {
+func (s *Streamer) process(ctx context.Context, pos candidatePosition, l1Finalized uint64, txn *espressoCommon.Transaction) {
 	batch, err := s.unmarshal(txn.Payload, l1Finalized)
 	if err != nil {
-		s.logger.Warn("failed to unmarshal batch", "hotShotHeight", hotShotHeight, "err", err)
+		s.logger.Warn("failed to unmarshal batch", "hotShotHeight", pos.hotShotHeight, "txIndex", pos.txIndex, "err", err)
 		return
 	}
 
@@ -602,7 +608,7 @@ func (s *Streamer) process(ctx context.Context, hotShotHeight uint64, l1Finalize
 		s.logger.Warn("Inserting undecided batch", "batch", batch.Hash())
 	case BatchAccept:
 	}
-	s.store.insert(batch, validity)
+	s.store.insert(pos, batch, validity)
 }
 
 // checkBatch validates a batch: its signer must be the batcher authorized at the
