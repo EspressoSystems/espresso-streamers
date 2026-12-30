@@ -191,7 +191,6 @@ type L2PayloadSource interface {
 	PayloadByHash(ctx context.Context, hash common.Hash) (*eth.ExecutionPayloadEnvelope, error)
 }
 
-//nolint:unused // Remove when Start and SetBatchPosition use the shared resolver.
 type (
 	// recoveryPoint pairs the checked L2 parent with the first HotShot height
 	// to scan, inclusive. Both values come from the same recovery attempt.
