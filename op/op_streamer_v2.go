@@ -52,8 +52,8 @@ type Streamer struct {
 	// every tick. Written only by the finality goroutine (and the priming poll).
 	lastValidatedFinalizedL2 uint64
 
-	// Cache for finalized L1 block hashes, keyed by L1 origin block number.
-	finalizedL1StateCache *lru.Cache[uint64, l1State]
+	// Share finalized L1 references between arrival checks and child selection.
+	finalizedL1StateCache *lru.Cache[uint64, eth.L1BlockRef]
 	// Authorized batcher keyed by the HotShot header's finalized L1 block.
 	batcherAtL1FinalizedCache *lru.Cache[uint64, common.Address]
 	pollerFunc                func(context.Context) (*eth.SyncStatus, error)
@@ -126,7 +126,7 @@ func NewStreamer(
 		return nil, fmt.Errorf("L2 block hash at origin batch position %d is the zero hash", originBatchPos)
 	}
 
-	finalizedL1StateCache, _ := lru.New[uint64, l1State](1000)
+	finalizedL1StateCache, _ := lru.New[uint64, eth.L1BlockRef](1000)
 	batcherAtL1FinalizedCache, _ := lru.New[uint64, common.Address](1000)
 	batchAuthenticatorCaller, err := bindings.NewBatchAuthenticatorCaller(batchAuthenticatorAddress, rollupL1Client)
 	if err != nil {
@@ -447,7 +447,11 @@ func (s *Streamer) getLatestFinalizedL1(ctx context.Context, syncStatusFinalized
 		)
 		return syncStatusFinalizedL1
 	}
-	if header.Number.Uint64() <= syncStatusFinalizedL1.Number {
+	ref := *eth.BlockRefFromHeader(header)
+	if ref.Number <= syncStatusFinalizedL1.Number {
+		if ref.ID() == syncStatusFinalizedL1.ID() {
+			s.finalizedL1StateCache.Add(ref.Number, ref)
+		}
 		return syncStatusFinalizedL1
 	}
 	head, headErr := s.rollupL1Client.HeaderByNumber(ctx, big.NewInt(int64(rpc.LatestBlockNumber)))
@@ -462,12 +466,8 @@ func (s *Streamer) getLatestFinalizedL1(ctx context.Context, syncStatusFinalized
 		return syncStatusFinalizedL1
 	}
 
-	return eth.L1BlockRef{
-		Number:     header.Number.Uint64(),
-		Hash:       header.Hash(),
-		ParentHash: header.ParentHash,
-		Time:       header.Time,
-	}
+	s.finalizedL1StateCache.Add(ref.Number, ref)
+	return ref
 }
 
 // confirmEspressoBlockHeight pins the HotShot height that is guaranteed not to hold
@@ -617,46 +617,16 @@ func (s *Streamer) checkBatch(ctx context.Context, batch *derivation.EspressoBat
 		return BatchPast
 	}
 
-	l1Finalized := batch.L1Finalized
-
 	s.mu.RLock()
 	finalizedL1 := s.finalizedL1
 	s.mu.RUnlock()
 
-	// Make sure the finalized L1 block is initialized before comparing block numbers.
-	if finalizedL1 == (eth.L1BlockRef{}) {
-		s.logger.Error("Finalized L1 block not initialized")
-		return BatchUndecided
+	verdict, err := s.checkAuthorization(ctx, batch, finalizedL1)
+	if err != nil {
+		s.logger.Warn("Failed to check batcher authorization, pending resync", "err", err)
 	}
-
-	// Ensure Espresso L1 finalized is actually finalized
-	if l1Finalized > finalizedL1.Number {
-		s.logger.Warn("HotShot header reports an L1 finality we have not observed yet, pending resync",
-			"headerL1Finalized", l1Finalized, "ourL1Finalized", finalizedL1.Number)
-		return BatchUndecided
-	}
-
-	// Look up the batcher authorized at l1Finalized which is read from Espresso Header
-	authorizedBatcher, ok := s.batcherAtL1FinalizedCache.Get(l1Finalized)
-	if !ok {
-		batcher, err := s.batchAuthenticatorCaller.EspressoBatcherAtBlock(
-			&bind.CallOpts{Context: ctx},
-			l1Finalized,
-		)
-		if err != nil {
-			s.logger.Warn("Failed to fetch the espresso batcher address, pending resync",
-				"l1Finalized", l1Finalized, "error", err)
-			return BatchUndecided
-		}
-		authorizedBatcher = batcher
-		s.batcherAtL1FinalizedCache.Add(l1Finalized, batcher)
-	}
-
-	if authorizedBatcher == (common.Address{}) || batch.SignerAddress != authorizedBatcher {
-		s.logger.Info(DroppingBatchLogPrefix+" with invalid espresso batcher",
-			"batch", batch.Hash(), "signer", batch.SignerAddress,
-			"l1Finalized", l1Finalized, "authorizedBatcher", authorizedBatcher)
-		return BatchDrop
+	if verdict != BatchAccept {
+		return verdict
 	}
 
 	// Signer is authorized. The declared L1 origin must be finalized before we can
@@ -676,26 +646,76 @@ func (s *Streamer) checkBatch(ctx context.Context, batch *derivation.EspressoBat
 		s.logger.Warn("Failed to fetch L1 origin state, pending resync", "error", err)
 		return BatchUndecided
 	}
-	if state.hash != origin.Hash {
+	if state.Hash != origin.Hash {
 		s.logger.Warn(DroppingBatchLogPrefix + " with invalid L1 origin hash")
 		return BatchDrop
 	}
 	return BatchAccept
 }
 
-// l1StateAt returns the L1 block hash at the given L1 block number, fetching
-// from L1 and caching the result on a cache miss.
-func (s *Streamer) l1StateAt(ctx context.Context, number uint64) (l1State, error) {
+// checkAuthorization uses the HotShot header's finalized L1 block, independent
+// of the origin declared by the candidate.
+func (s *Streamer) checkAuthorization(ctx context.Context, batch *derivation.EspressoBatch, finalizedL1 eth.L1BlockRef) (BatchValidity, error) {
+	l1Finalized := batch.L1Finalized
+	// Make sure the finalized L1 block is initialized before comparing block numbers.
+	if finalizedL1 == (eth.L1BlockRef{}) {
+		s.logger.Error("Finalized L1 block not initialized")
+		return BatchUndecided, nil
+	}
+
+	// Ensure Espresso L1 finalized is actually finalized
+	if l1Finalized > finalizedL1.Number {
+		s.logger.Warn("HotShot header reports an L1 finality we have not observed yet, pending resync",
+			"headerL1Finalized", l1Finalized, "ourL1Finalized", finalizedL1.Number)
+		return BatchUndecided, nil
+	}
+
+	// Look up the batcher authorized at l1Finalized which is read from Espresso Header
+	authorizedBatcher, ok := s.batcherAtL1FinalizedCache.Get(l1Finalized)
+	if !ok {
+		rpcCtx, cancel := context.WithTimeout(ctx, pollRPCTimeout)
+		defer cancel()
+		batcher, err := s.batchAuthenticatorCaller.EspressoBatcherAtBlock(
+			&bind.CallOpts{Context: rpcCtx}, l1Finalized,
+		)
+		if ctx.Err() != nil {
+			return BatchUndecided, ctx.Err()
+		}
+		if err != nil {
+			return BatchUndecided, fmt.Errorf("%w: authorized batcher at L1 block %d: %w", ErrSourceUnavailable, l1Finalized, err)
+		}
+		authorizedBatcher = batcher
+		s.batcherAtL1FinalizedCache.Add(l1Finalized, batcher)
+	}
+
+	if authorizedBatcher == (common.Address{}) || batch.SignerAddress != authorizedBatcher {
+		s.logger.Info(DroppingBatchLogPrefix+" with invalid espresso batcher",
+			"batch", batch.Hash(), "signer", batch.SignerAddress,
+			"l1Finalized", l1Finalized, "authorizedBatcher", authorizedBatcher)
+		return BatchDrop, nil
+	}
+	return BatchAccept, nil
+}
+
+// l1StateAt reads only heights the caller has checked against L1 finality.
+func (s *Streamer) l1StateAt(ctx context.Context, number uint64) (eth.L1BlockRef, error) {
 	if state, ok := s.finalizedL1StateCache.Get(number); ok {
 		return state, nil
 	}
 
-	hash, err := s.rollupL1Client.HeaderHashByNumber(ctx, new(big.Int).SetUint64(number))
-	if err != nil {
-		return l1State{}, fmt.Errorf("failed to fetch L1 header: %w", err)
+	rpcCtx, cancel := context.WithTimeout(ctx, pollRPCTimeout)
+	defer cancel()
+	header, err := s.rollupL1Client.HeaderByNumber(rpcCtx, new(big.Int).SetUint64(number))
+	if ctx.Err() != nil {
+		return eth.L1BlockRef{}, ctx.Err()
 	}
-
-	state := l1State{hash: hash}
+	if err != nil {
+		return eth.L1BlockRef{}, fmt.Errorf("%w: L1 header %d: %w", ErrSourceUnavailable, number, err)
+	}
+	if header == nil || header.Number == nil || !header.Number.IsUint64() || header.Number.Uint64() != number {
+		return eth.L1BlockRef{}, fmt.Errorf("%w: expected L1 header %d", ErrSourceUnavailable, number)
+	}
+	state := *eth.BlockRefFromHeader(header)
 	s.finalizedL1StateCache.Add(number, state)
 	return state, nil
 }

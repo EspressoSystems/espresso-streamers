@@ -208,10 +208,3 @@ type (
 		Resolve(ctx context.Context, safeHash common.Hash) (recoveryPoint, error)
 	}
 )
-
-// Subset of L1 state we're interested in for a particular L1 origin block:
-// the block hash, used to validate a batch's declared L1 origin.
-type l1State struct {
-	// Block hash
-	hash common.Hash
-}

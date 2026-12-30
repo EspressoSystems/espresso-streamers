@@ -76,7 +76,7 @@ func chainedBatch(l2Number uint64, parentHash common.Hash, signer common.Address
 		Batch: derive.SingularBatch{
 			ParentHash: parentHash,
 			EpochNum:   rollup.Epoch(originNumber),
-			EpochHash:  createHashFromHeight(originNumber),
+			EpochHash:  createL1BlockRef(originNumber).Hash,
 			Timestamp:  l2Number,
 		},
 		L1InfoDeposit: geth_types.NewTx(&geth_types.DepositTx{
@@ -171,7 +171,7 @@ func TestCheckBatchAuthorizesL1FinalizedBatcher(t *testing.T) {
 			// Seed both caches so the check resolves without touching the mock L1 client
 			// or the BatchAuthenticator binding.
 			streamer.batcherAtL1FinalizedCache.Add(l1FinalizedNumber, tc.l1FinalizedBatcher)
-			streamer.finalizedL1StateCache.Add(originNumber, l1State{hash: createHashFromHeight(originNumber)})
+			streamer.finalizedL1StateCache.Add(originNumber, createL1BlockRef(originNumber))
 
 			batch := chainedBatch(10, common.Hash{}, tc.signer, originNumber)
 			batch.L1Finalized = l1FinalizedNumber
@@ -194,7 +194,7 @@ func TestCheckBatchAuthorizesAgainstL1FinalizedNotOrigin(t *testing.T) {
 
 	_, streamer := newTestStreamer(t, 1, newBatcher, 1)
 	streamer.finalizedL1 = createL1BlockRef(100)
-	streamer.finalizedL1StateCache.Add(originNumber, l1State{hash: createHashFromHeight(originNumber)})
+	streamer.finalizedL1StateCache.Add(originNumber, createL1BlockRef(originNumber))
 
 	// Distinct batchers at the two blocks: if the origin were consulted, oldBatcher
 	// would be accepted.
@@ -245,7 +245,7 @@ func TestCheckBatchDropsMismatchedOriginHash(t *testing.T) {
 	batch := chainedBatch(10, common.Hash{}, batcher, originNumber)
 	batch.L1Finalized = l1FinalizedNumber
 	// Real L1 reports a different hash at that height than the batch declares.
-	streamer.finalizedL1StateCache.Add(originNumber, l1State{hash: common.HexToHash("0xdeadbeef")})
+	streamer.finalizedL1StateCache.Add(originNumber, eth.L1BlockRef{Number: originNumber, Hash: common.HexToHash("0xdeadbeef")})
 
 	require.Equal(t, BatchDrop, streamer.checkBatch(context.Background(), batch))
 }
@@ -392,8 +392,8 @@ func TestStoreKeepsCompetingCandidatesWithSameParent(t *testing.T) {
 	streamer.batcherAtL1FinalizedCache.Add(l1Finalized, batcher)
 	// Both origins are finalized, but the bad one's hash does not match L1.
 	streamer.finalizedL1 = createL1BlockRef(100)
-	streamer.finalizedL1StateCache.Add(badOrigin, l1State{hash: common.HexToHash("0xreorged")})
-	streamer.finalizedL1StateCache.Add(goodOrigin, l1State{hash: createHashFromHeight(goodOrigin)})
+	streamer.finalizedL1StateCache.Add(badOrigin, eth.L1BlockRef{Number: badOrigin, Hash: common.HexToHash("0xbad")})
+	streamer.finalizedL1StateCache.Add(goodOrigin, createL1BlockRef(goodOrigin))
 
 	bad := chainedBatch(origin+1, parent, batcher, badOrigin)
 	bad.L1Finalized = l1Finalized
