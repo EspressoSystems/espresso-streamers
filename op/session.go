@@ -2,8 +2,12 @@ package op
 
 import (
 	"context"
+	"fmt"
+	"math"
 	"sync"
 
+	"github.com/EspressoSystems/espresso-streamers/op/derivation"
+	"github.com/ethereum-optimism/optimism/op-node/rollup"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
 	"github.com/ethereum/go-ethereum/common"
 )
@@ -13,7 +17,7 @@ import (
 type streamLifecycle struct {
 	resolver    recoveryResolver
 	poll        func(context.Context) // returns when both polling loops exit
-	selectChild func(context.Context, recoveryPoint, eth.L2BlockRef) (*Child, error)
+	selectChild func(context.Context, *streamSession, eth.L2BlockRef) (*Child, error)
 
 	// Never hold mu across a source lookup, selection or polling shutdown.
 	mu          sync.Mutex
@@ -30,6 +34,57 @@ type streamSession struct {
 	point  recoveryPoint
 	ctx    context.Context
 	cancel context.CancelCauseFunc
+}
+
+// candidateSource owns the session's read position and candidate history.
+// Fetches run in the background. A lookup returns an Espresso-ordered snapshot
+// at one height, no candidates yet, or an error if required history is missing.
+// It must never expose entries beyond a gap or from a superseded session.
+type candidateSource interface {
+	fetch(ctx context.Context, session *streamSession) (caughtUp bool, err error)
+	candidates(ctx context.Context, session *streamSession, height uint64) ([]*derivation.EspressoBatch, error)
+}
+
+// newLifecycle connects the session API to the OP rules and the two pollers.
+// The resolver supplies the checked anchor and the only scan boundary.
+func (s *Streamer) newLifecycle(cfg *rollup.Config, resolver recoveryResolver, source candidateSource) *streamLifecycle {
+	l := &streamLifecycle{resolver: resolver}
+	l.poll = func(ctx context.Context) {
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			tick := func(ctx context.Context) { s.refreshFinality(ctx) }
+			tick(ctx)
+			s.pollFinality(ctx, tick)
+		})
+		s.pollHotShot(ctx, func(ctx context.Context) (bool, error) {
+			session, err := l.activeSession()
+			if err != nil {
+				// Recovery is pending. Keep finality polling independently.
+				return true, nil
+			}
+			fetchCtx, release := session.requestContext(ctx)
+			defer release()
+			caughtUp, err := source.fetch(fetchCtx, session)
+			if session.ctx.Err() != nil {
+				// Don't carry the old session's retry delay into the new one.
+				return false, nil
+			}
+			return caughtUp, err
+		})
+		wg.Wait()
+	}
+	l.selectChild = func(ctx context.Context, session *streamSession, parent eth.L2BlockRef) (*Child, error) {
+		if parent.Hash == (common.Hash{}) || parent.Number == math.MaxUint64 || parent.Time > math.MaxUint64-cfg.BlockTime {
+			return nil, fmt.Errorf("%w: invalid L2 parent %s", ErrInconsistentInput, parent)
+		}
+		height := parent.Number + 1
+		candidates, err := source.candidates(ctx, session, height)
+		if err != nil {
+			return nil, fmt.Errorf("%w: candidates for L2 block %d: %w", ErrSourceUnavailable, height, err)
+		}
+		return s.selectChild(ctx, cfg, parent, candidates)
+	}
+	return l
 }
 
 func (l *streamLifecycle) Start(ctx context.Context, safeHash common.Hash) (Session, error) {
@@ -116,7 +171,7 @@ func (l *streamLifecycle) NextChild(ctx context.Context, sessionID uint64, paren
 
 	callCtx, release := s.requestContext(ctx)
 	defer release()
-	child, err := l.selectChild(callCtx, s.point, parent)
+	child, err := l.selectChild(callCtx, s, parent)
 	// A source may finish successfully even after cancellation.
 	if cause := context.Cause(s.ctx); cause != nil {
 		return nil, cause

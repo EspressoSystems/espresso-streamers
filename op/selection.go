@@ -3,14 +3,12 @@ package op
 import (
 	"context"
 	"fmt"
-	"math"
 
 	"github.com/EspressoSystems/espresso-streamers/op/derivation"
 	"github.com/ethereum-optimism/optimism/op-node/rollup"
 	"github.com/ethereum-optimism/optimism/op-node/rollup/derive"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
 	oplog "github.com/ethereum-optimism/optimism/op-service/log"
-	"github.com/ethereum/go-ethereum/common"
 )
 
 // selectChild evaluates a complete, Espresso-ordered set of structurally valid candidates.
@@ -18,9 +16,6 @@ import (
 func (s *Streamer) selectChild(ctx context.Context, cfg *rollup.Config, parent eth.L2BlockRef, candidates []*derivation.EspressoBatch) (*Child, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
-	}
-	if parent.Hash == (common.Hash{}) || parent.Number == math.MaxUint64 || parent.Time > math.MaxUint64-cfg.BlockTime {
-		return nil, fmt.Errorf("%w: invalid L2 parent %s", ErrInconsistentInput, parent)
 	}
 	if len(candidates) == 0 {
 		return nil, nil
