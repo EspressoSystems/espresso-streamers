@@ -252,11 +252,9 @@ func (m *MockStreamerSource) AddEspressoTransactionData(height, namespace uint64
 
 var _ L1Client = (*MockStreamerSource)(nil)
 
-// L1 Client methods
-
+// HeaderHashByNumber supplies the mock L2 chain's height-based hashes.
 func (m *MockStreamerSource) HeaderHashByNumber(ctx context.Context, number *big.Int) (common.Hash, error) {
-	l1Ref := createL1BlockRef(number.Uint64())
-	return l1Ref.Hash, nil
+	return createHashFromHeight(number.Uint64()), nil
 }
 
 // boundedL2Client wraps the mock in an L2 role whose chain ends at head: higher
@@ -295,10 +293,7 @@ func (m *MockStreamerSource) HeaderByNumber(ctx context.Context, number *big.Int
 		}
 	}
 
-	return &geth_types.Header{
-		Number: new(big.Int).SetUint64(height),
-		Time:   height,
-	}, nil
+	return mockL1Header(height), nil
 }
 
 // espressoBatcherAtBlockSelector is the 4-byte function selector for
@@ -494,7 +489,7 @@ func (l *NoOpLogger) Error(msg string, ctx ...interface{})                      
 func (l *NoOpLogger) Crit(msg string, ctx ...interface{})                                  { panic("critical error") }
 func (l *NoOpLogger) Write(level slog.Level, msg string, attrs ...any)                     {}
 func (l *NoOpLogger) Enabled(ctx context.Context, level slog.Level) bool                   { return true }
-func (l *NoOpLogger) Handler() slog.Handler                                                { return nil }
+func (l *NoOpLogger) Handler() slog.Handler                                                { return slog.DiscardHandler }
 func (l *NoOpLogger) TraceContext(ctx context.Context, msg string, ctxArgs ...interface{}) {}
 func (l *NoOpLogger) DebugContext(ctx context.Context, msg string, ctxArgs ...interface{}) {}
 func (l *NoOpLogger) InfoContext(ctx context.Context, msg string, ctxArgs ...interface{})  {}
@@ -514,20 +509,12 @@ func createHashFromHeight(height uint64) common.Hash {
 	return hash
 }
 
-// createL1BlockRef creates a mock L1BlockRef for testing purposes, with the
-// every field being derived from the provided height.  This should be
-// sufficient for testing purposes.
+func mockL1Header(height uint64) *geth_types.Header {
+	return &geth_types.Header{Number: new(big.Int).SetUint64(height), Time: height}
+}
+
 func createL1BlockRef(height uint64) eth.L1BlockRef {
-	var parentHash common.Hash
-	if height > 0 {
-		parentHash = createHashFromHeight(height - 1)
-	}
-	return eth.L1BlockRef{
-		Number:     height,
-		Hash:       createHashFromHeight(height),
-		ParentHash: parentHash,
-		Time:       height,
-	}
+	return *eth.BlockRefFromHeader(mockL1Header(height))
 }
 
 // createL2BlockRef creates a mock L2BlockRef for testing purposes, with the

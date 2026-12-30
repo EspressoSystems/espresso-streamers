@@ -52,8 +52,8 @@ type Streamer struct {
 	// every tick. Written only by the finality goroutine (and the priming poll).
 	lastValidatedFinalizedL2 uint64
 
-	// Cache for finalized L1 block hashes, keyed by L1 origin block number.
-	finalizedL1StateCache *lru.Cache[uint64, l1State]
+	// Share finalized L1 references between arrival checks and child selection.
+	finalizedL1StateCache *lru.Cache[uint64, eth.L1BlockRef]
 	// Authorized batcher keyed by the HotShot header's finalized L1 block.
 	batcherAtL1FinalizedCache *lru.Cache[uint64, common.Address]
 	pollerFunc                func(context.Context) (*eth.SyncStatus, error)
@@ -126,7 +126,7 @@ func NewStreamer(
 		return nil, fmt.Errorf("L2 block hash at origin batch position %d is the zero hash", originBatchPos)
 	}
 
-	finalizedL1StateCache, _ := lru.New[uint64, l1State](1000)
+	finalizedL1StateCache, _ := lru.New[uint64, eth.L1BlockRef](1000)
 	batcherAtL1FinalizedCache, _ := lru.New[uint64, common.Address](1000)
 	batchAuthenticatorCaller, err := bindings.NewBatchAuthenticatorCaller(batchAuthenticatorAddress, rollupL1Client)
 	if err != nil {
@@ -177,11 +177,11 @@ func (s *Streamer) Start(ctx context.Context) error {
 	s.wg.Add(2)
 	go func() {
 		defer s.wg.Done()
-		s.pollFinality(ctx)
+		s.pollFinality(ctx, s.finalityTick)
 	}()
 	go func() {
 		defer s.wg.Done()
-		s.pollHotShot(ctx)
+		s.pollHotShot(ctx, s.fetchEspressoTransactions)
 	}()
 	return nil
 }
@@ -261,11 +261,8 @@ func (s *Streamer) SetBatchPosition(l2Head eth.L2BlockRef) {
 	s.store.setBatchPosition(l2Head.Number+1, l2Head.Hash)
 }
 
-// pollFinality keeps the streamer's view of finality current, on an interval. It is
-// deliberately not hot: finality only advances at L1 block time, and each pass costs a
-// sync-status call plus a light client read. Running it apart from the HotShot loop
-// also keeps a slow fetch from delaying finality, and vice versa.
-func (s *Streamer) pollFinality(ctx context.Context) {
+// pollFinality runs independently so a slow HotShot fetch cannot delay finality.
+func (s *Streamer) pollFinality(ctx context.Context, tick func(context.Context)) {
 	defer s.logger.Info("finality poll loop returning")
 
 	ticker := time.NewTicker(s.finalityInterval)
@@ -277,7 +274,7 @@ func (s *Streamer) pollFinality(ctx context.Context) {
 			return
 		case <-ticker.C:
 		}
-		s.finalityTick(ctx)
+		tick(ctx)
 	}
 }
 
@@ -317,15 +314,14 @@ func (s *Streamer) fastForwardToFallback(ctx context.Context) {
 	s.hotShotPos = fallback
 }
 
-// pollHotShot runs hot: it keeps pulling from HotShot as fast as the query service will
-// serve, so a backlog is consumed at the rate the endpoints allow rather than one batch
-// of blocks per tick. Only a failed fetch pauses it, for retryTime.
-func (s *Streamer) pollHotShot(ctx context.Context) {
+// pollHotShot catches up continuously, backs off on errors and waits between
+// checks at the head.
+func (s *Streamer) pollHotShot(ctx context.Context, fetch func(context.Context) (bool, error)) {
 	defer s.logger.Info("hotshot poll loop returning")
 
 	for ctx.Err() == nil {
 		fetchCtx, cancelFetch := context.WithTimeout(ctx, pollRPCTimeout)
-		caughtUp, err := s.fetchEspressoTransactions(fetchCtx)
+		caughtUp, err := fetch(fetchCtx)
 		cancelFetch()
 
 		if err == nil {
@@ -361,6 +357,19 @@ func (s *Streamer) pollHotShot(ctx context.Context) {
 // position, returning the finalized L2 height it saw so the caller can decide whether the
 // store needs pruning. It returns 0 when the sync status could not be used.
 func (s *Streamer) pollForFinality(ctx context.Context) uint64 {
+	finalized := s.refreshFinality(ctx)
+	if finalized == (eth.L2BlockRef{}) {
+		return 0
+	}
+	confirmCtx, cancelConfirm := context.WithTimeout(ctx, pollRPCTimeout)
+	defer cancelConfirm()
+	s.confirmEspressoBlockHeight(confirmCtx, finalized.L1Origin)
+	return finalized.Number
+}
+
+// refreshFinality updates the selection inputs without changing the scan
+// boundary. Only the legacy polling path uses finality to look up a checkpoint.
+func (s *Streamer) refreshFinality(ctx context.Context) eth.L2BlockRef {
 	// Each phase gets its own timeout so a slow phase cannot starve the ones after
 	// it (the L2 validation below must not inherit an exhausted budget).
 	statusCtx, cancelStatus := context.WithTimeout(ctx, pollRPCTimeout)
@@ -368,16 +377,16 @@ func (s *Streamer) pollForFinality(ctx context.Context) uint64 {
 	syncStatus, err := s.pollerFunc(statusCtx)
 	if err != nil {
 		s.logger.Warn("failed to fetch sync status", "err", err)
-		return 0
+		return eth.L2BlockRef{}
 	}
 	if syncStatus == nil {
 		s.logger.Warn("sync status is nil")
-		return 0
+		return eth.L2BlockRef{}
 	}
 	finalizedL1 := s.getLatestFinalizedL1(statusCtx, syncStatus.FinalizedL1)
 	if finalizedL1 == (eth.L1BlockRef{}) {
 		s.logger.Warn("finalized L1 block is empty")
-		return 0
+		return eth.L2BlockRef{}
 	}
 
 	s.mu.Lock()
@@ -387,15 +396,10 @@ func (s *Streamer) pollForFinality(ctx context.Context) uint64 {
 		s.mu.Unlock()
 		s.logger.Warn("ignoring regressed finalized L1 block",
 			"current", current.Number, "reported", finalizedL1.Number)
-		return 0
+		return eth.L2BlockRef{}
 	}
 	s.finalizedL1 = finalizedL1
 	s.mu.Unlock()
-
-	// Nothing is finalized yet, so there is no L1 origin to pin a HotShot height to.
-	if syncStatus.FinalizedL2 == (eth.L2BlockRef{}) {
-		return 0
-	}
 
 	// Validate the reading against the local chain before pruning or the fallback
 	// consume it: the hash must match, not merely resolve.
@@ -404,7 +408,7 @@ func (s *Streamer) pollForFinality(ctx context.Context) uint64 {
 		if syncStatus.FinalizedL2.Hash == (common.Hash{}) {
 			s.logger.Warn("finalized L2 reading carries a zero hash, ignoring",
 				"finalizedL2", syncStatus.FinalizedL2.Number)
-			return 0
+			return eth.L2BlockRef{}
 		}
 		verifyCtx, cancelVerify := context.WithTimeout(ctx, pollRPCTimeout)
 		localHash, err := s.l2Client.HeaderHashByNumber(verifyCtx, new(big.Int).SetUint64(syncStatus.FinalizedL2.Number))
@@ -415,16 +419,12 @@ func (s *Streamer) pollForFinality(ctx context.Context) uint64 {
 				"reportedHash", syncStatus.FinalizedL2.Hash,
 				"localHash", localHash,
 				"err", err)
-			return 0
+			return eth.L2BlockRef{}
 		}
 		s.lastValidatedFinalizedL2 = syncStatus.FinalizedL2.Number
 	}
 
-	confirmCtx, cancelConfirm := context.WithTimeout(ctx, pollRPCTimeout)
-	s.confirmEspressoBlockHeight(confirmCtx, syncStatus.FinalizedL2.L1Origin)
-	cancelConfirm()
-
-	return syncStatus.FinalizedL2.Number
+	return syncStatus.FinalizedL2
 }
 
 // getLatestFinalizedL1 returns whichever view of L1 finality is further ahead: the one the
@@ -447,7 +447,11 @@ func (s *Streamer) getLatestFinalizedL1(ctx context.Context, syncStatusFinalized
 		)
 		return syncStatusFinalizedL1
 	}
-	if header.Number.Uint64() <= syncStatusFinalizedL1.Number {
+	ref := *eth.BlockRefFromHeader(header)
+	if ref.Number <= syncStatusFinalizedL1.Number {
+		if ref.ID() == syncStatusFinalizedL1.ID() {
+			s.finalizedL1StateCache.Add(ref.Number, ref)
+		}
 		return syncStatusFinalizedL1
 	}
 	head, headErr := s.rollupL1Client.HeaderByNumber(ctx, big.NewInt(int64(rpc.LatestBlockNumber)))
@@ -462,12 +466,8 @@ func (s *Streamer) getLatestFinalizedL1(ctx context.Context, syncStatusFinalized
 		return syncStatusFinalizedL1
 	}
 
-	return eth.L1BlockRef{
-		Number:     header.Number.Uint64(),
-		Hash:       header.Hash(),
-		ParentHash: header.ParentHash,
-		Time:       header.Time,
-	}
+	s.finalizedL1StateCache.Add(ref.Number, ref)
+	return ref
 }
 
 // confirmEspressoBlockHeight pins the HotShot height that is guaranteed not to hold
@@ -617,46 +617,16 @@ func (s *Streamer) checkBatch(ctx context.Context, batch *derivation.EspressoBat
 		return BatchPast
 	}
 
-	l1Finalized := batch.L1Finalized
-
 	s.mu.RLock()
 	finalizedL1 := s.finalizedL1
 	s.mu.RUnlock()
 
-	// Make sure the finalized L1 block is initialized before comparing block numbers.
-	if finalizedL1 == (eth.L1BlockRef{}) {
-		s.logger.Error("Finalized L1 block not initialized")
-		return BatchUndecided
+	verdict, err := s.checkAuthorization(ctx, batch, finalizedL1)
+	if err != nil {
+		s.logger.Warn("Failed to check batcher authorization, pending resync", "err", err)
 	}
-
-	// Ensure Espresso L1 finalized is actually finalized
-	if l1Finalized > finalizedL1.Number {
-		s.logger.Warn("HotShot header reports an L1 finality we have not observed yet, pending resync",
-			"headerL1Finalized", l1Finalized, "ourL1Finalized", finalizedL1.Number)
-		return BatchUndecided
-	}
-
-	// Look up the batcher authorized at l1Finalized which is read from Espresso Header
-	authorizedBatcher, ok := s.batcherAtL1FinalizedCache.Get(l1Finalized)
-	if !ok {
-		batcher, err := s.batchAuthenticatorCaller.EspressoBatcherAtBlock(
-			&bind.CallOpts{Context: ctx},
-			l1Finalized,
-		)
-		if err != nil {
-			s.logger.Warn("Failed to fetch the espresso batcher address, pending resync",
-				"l1Finalized", l1Finalized, "error", err)
-			return BatchUndecided
-		}
-		authorizedBatcher = batcher
-		s.batcherAtL1FinalizedCache.Add(l1Finalized, batcher)
-	}
-
-	if authorizedBatcher == (common.Address{}) || batch.SignerAddress != authorizedBatcher {
-		s.logger.Info(DroppingBatchLogPrefix+" with invalid espresso batcher",
-			"batch", batch.Hash(), "signer", batch.SignerAddress,
-			"l1Finalized", l1Finalized, "authorizedBatcher", authorizedBatcher)
-		return BatchDrop
+	if verdict != BatchAccept {
+		return verdict
 	}
 
 	// Signer is authorized. The declared L1 origin must be finalized before we can
@@ -676,26 +646,76 @@ func (s *Streamer) checkBatch(ctx context.Context, batch *derivation.EspressoBat
 		s.logger.Warn("Failed to fetch L1 origin state, pending resync", "error", err)
 		return BatchUndecided
 	}
-	if state.hash != origin.Hash {
+	if state.Hash != origin.Hash {
 		s.logger.Warn(DroppingBatchLogPrefix + " with invalid L1 origin hash")
 		return BatchDrop
 	}
 	return BatchAccept
 }
 
-// l1StateAt returns the L1 block hash at the given L1 block number, fetching
-// from L1 and caching the result on a cache miss.
-func (s *Streamer) l1StateAt(ctx context.Context, number uint64) (l1State, error) {
+// checkAuthorization uses the HotShot header's finalized L1 block, independent
+// of the origin declared by the candidate.
+func (s *Streamer) checkAuthorization(ctx context.Context, batch *derivation.EspressoBatch, finalizedL1 eth.L1BlockRef) (BatchValidity, error) {
+	l1Finalized := batch.L1Finalized
+	// Make sure the finalized L1 block is initialized before comparing block numbers.
+	if finalizedL1 == (eth.L1BlockRef{}) {
+		s.logger.Error("Finalized L1 block not initialized")
+		return BatchUndecided, nil
+	}
+
+	// Ensure Espresso L1 finalized is actually finalized
+	if l1Finalized > finalizedL1.Number {
+		s.logger.Warn("HotShot header reports an L1 finality we have not observed yet, pending resync",
+			"headerL1Finalized", l1Finalized, "ourL1Finalized", finalizedL1.Number)
+		return BatchUndecided, nil
+	}
+
+	// Look up the batcher authorized at l1Finalized which is read from Espresso Header
+	authorizedBatcher, ok := s.batcherAtL1FinalizedCache.Get(l1Finalized)
+	if !ok {
+		rpcCtx, cancel := context.WithTimeout(ctx, pollRPCTimeout)
+		defer cancel()
+		batcher, err := s.batchAuthenticatorCaller.EspressoBatcherAtBlock(
+			&bind.CallOpts{Context: rpcCtx}, l1Finalized,
+		)
+		if ctx.Err() != nil {
+			return BatchUndecided, ctx.Err()
+		}
+		if err != nil {
+			return BatchUndecided, fmt.Errorf("%w: authorized batcher at L1 block %d: %w", ErrSourceUnavailable, l1Finalized, err)
+		}
+		authorizedBatcher = batcher
+		s.batcherAtL1FinalizedCache.Add(l1Finalized, batcher)
+	}
+
+	if authorizedBatcher == (common.Address{}) || batch.SignerAddress != authorizedBatcher {
+		s.logger.Info(DroppingBatchLogPrefix+" with invalid espresso batcher",
+			"batch", batch.Hash(), "signer", batch.SignerAddress,
+			"l1Finalized", l1Finalized, "authorizedBatcher", authorizedBatcher)
+		return BatchDrop, nil
+	}
+	return BatchAccept, nil
+}
+
+// l1StateAt reads only heights the caller has checked against L1 finality.
+func (s *Streamer) l1StateAt(ctx context.Context, number uint64) (eth.L1BlockRef, error) {
 	if state, ok := s.finalizedL1StateCache.Get(number); ok {
 		return state, nil
 	}
 
-	hash, err := s.rollupL1Client.HeaderHashByNumber(ctx, new(big.Int).SetUint64(number))
-	if err != nil {
-		return l1State{}, fmt.Errorf("failed to fetch L1 header: %w", err)
+	rpcCtx, cancel := context.WithTimeout(ctx, pollRPCTimeout)
+	defer cancel()
+	header, err := s.rollupL1Client.HeaderByNumber(rpcCtx, new(big.Int).SetUint64(number))
+	if ctx.Err() != nil {
+		return eth.L1BlockRef{}, ctx.Err()
 	}
-
-	state := l1State{hash: hash}
+	if err != nil {
+		return eth.L1BlockRef{}, fmt.Errorf("%w: L1 header %d: %w", ErrSourceUnavailable, number, err)
+	}
+	if header == nil || header.Number == nil || !header.Number.IsUint64() || header.Number.Uint64() != number {
+		return eth.L1BlockRef{}, fmt.Errorf("%w: expected L1 header %d", ErrSourceUnavailable, number)
+	}
+	state := *eth.BlockRefFromHeader(header)
 	s.finalizedL1StateCache.Add(number, state)
 	return state, nil
 }

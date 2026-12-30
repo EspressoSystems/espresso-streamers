@@ -191,7 +191,6 @@ type L2PayloadSource interface {
 	PayloadByHash(ctx context.Context, hash common.Hash) (*eth.ExecutionPayloadEnvelope, error)
 }
 
-//nolint:unused // Remove when Start and SetBatchPosition use the shared resolver.
 type (
 	// recoveryPoint pairs the checked L2 parent with the first HotShot height
 	// to scan, inclusive. Both values come from the same recovery attempt.
@@ -208,10 +207,3 @@ type (
 		Resolve(ctx context.Context, safeHash common.Hash) (recoveryPoint, error)
 	}
 )
-
-// Subset of L1 state we're interested in for a particular L1 origin block:
-// the block hash, used to validate a batch's declared L1 origin.
-type l1State struct {
-	// Block hash
-	hash common.Hash
-}
